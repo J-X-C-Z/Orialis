@@ -29,10 +29,30 @@ pub(crate) struct Credentials {
 pub(crate) struct SessionResponse {
     #[serde(rename = "userId")]
     user_id: String,
+    username: String,
+    #[serde(rename = "displayName")]
+    display_name: Option<String>,
+    role: String,
     #[serde(rename = "accessToken")]
     access_token: String,
     #[serde(rename = "expiresAt")]
     expires_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Principal {
+    pub(crate) user_id: String,
+    pub(crate) username: String,
+    pub(crate) display_name: Option<String>,
+    pub(crate) role: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct PrincipalRow {
+    id: String,
+    username: String,
+    display_name: Option<String>,
+    role: String,
 }
 
 pub(crate) fn hash_token(token: &str) -> String {
@@ -101,6 +121,13 @@ pub(crate) async fn authenticated_user(
     headers: &HeaderMap,
     pool: &SqlitePool,
 ) -> Result<String, AppError> {
+    Ok(authenticated_principal(headers, pool).await?.user_id)
+}
+
+pub(crate) async fn authenticated_principal(
+    headers: &HeaderMap,
+    pool: &SqlitePool,
+) -> Result<Principal, AppError> {
     let token = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
@@ -116,15 +143,45 @@ pub(crate) async fn authenticated_user(
                 })
         });
     if let Some(token) = token {
-        return sqlx::query_scalar::<_, String>(
-            "SELECT user_id FROM user_sessions
-             WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
+        return sqlx::query_as::<_, PrincipalRow>(
+            "SELECT u.id,u.username,u.display_name,u.role
+             FROM user_sessions s JOIN users u ON u.id=s.user_id
+             WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?
+               AND u.status = 'active'",
         )
         .bind(hash_token(token))
         .bind(now())
         .fetch_optional(pool)
         .await?
+        .map(Principal::from)
         .ok_or(AppError::Unauthorized);
+    }
+    if let Some(token) = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .and_then(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer").then_some(token))
+        .filter(|token| !token.is_empty())
+    {
+        let principal = sqlx::query_as::<_, PrincipalRow>(
+            "SELECT u.id,u.username,u.display_name,u.role
+             FROM mcp_tokens t JOIN users u ON u.id=t.user_id
+             WHERE t.token_hash=? AND t.revoked_at IS NULL
+               AND (t.expires_at IS NULL OR t.expires_at > ?)
+               AND u.status='active'",
+        )
+        .bind(hash_token(token))
+        .bind(now())
+        .fetch_optional(pool)
+        .await?;
+        if let Some(principal) = principal {
+            sqlx::query("UPDATE mcp_tokens SET last_used_at=? WHERE token_hash=?")
+                .bind(now())
+                .bind(hash_token(token))
+                .execute(pool)
+                .await?;
+            return Ok(principal.into());
+        }
     }
     if !config::development_device_auth_enabled() {
         return Err(AppError::Unauthorized);
@@ -142,7 +199,7 @@ pub(crate) async fn authenticated_user(
         .fetch_optional(pool)
         .await?
     {
-        return Ok(user_id);
+        return load_principal(pool, &user_id).await;
     }
     let user_id = new_id();
     sqlx::query(
@@ -156,11 +213,45 @@ pub(crate) async fn authenticated_user(
     .bind(now())
     .execute(pool)
     .await?;
-    sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE username=?")
+    let user_id = sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE username=?")
         .bind(username)
         .fetch_one(pool)
         .await
-        .map_err(AppError::from)
+        .map_err(AppError::from)?;
+    load_principal(pool, &user_id).await
+}
+
+async fn load_principal(pool: &SqlitePool, user_id: &str) -> Result<Principal, AppError> {
+    sqlx::query_as::<_, PrincipalRow>(
+        "SELECT id,username,display_name,role FROM users WHERE id=? AND status='active'",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    .map(Principal::from)
+    .ok_or(AppError::Unauthorized)
+}
+
+impl From<PrincipalRow> for Principal {
+    fn from(row: PrincipalRow) -> Self {
+        Self {
+            user_id: row.id,
+            username: row.username,
+            display_name: row.display_name,
+            role: row.role,
+        }
+    }
+}
+
+pub(crate) async fn require_admin(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<Principal, AppError> {
+    let principal = authenticated_principal(headers, &state.pool).await?;
+    if principal.role != "admin" {
+        return Err(AppError::Forbidden("administrator access required".into()));
+    }
+    Ok(principal)
 }
 
 /// Accept the configured Agent token for HTTP attachment operations. The
@@ -170,8 +261,8 @@ pub(crate) async fn authenticated_user_or_agent(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<String, AppError> {
-    if let Ok(user_id) = authenticated_user(headers, &state.pool).await {
-        return Ok(user_id);
+    if let Ok(principal) = authenticated_principal(headers, &state.pool).await {
+        return Ok(principal.user_id);
     }
     let valid_agent_token = headers
         .get("authorization")
@@ -186,7 +277,9 @@ pub(crate) async fn authenticated_user_or_agent(
         return Err(AppError::Unauthorized);
     }
     if let Some(user_id) = state.agent_user_id.as_deref() {
-        let exists = sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM users WHERE id=?)")
+        let exists = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND status='active')",
+        )
             .bind(user_id)
             .fetch_one(&state.pool)
             .await?;
@@ -210,15 +303,30 @@ pub(crate) async fn register(
     Json(input): Json<Credentials>,
 ) -> Result<(StatusCode, Json<SessionResponse>), AppError> {
     validate_credentials(&input.username, &input.password)?;
+    let registration = sqlx::query_scalar::<_, String>(
+        "SELECT registration FROM admin_settings WHERE singleton=1",
+    )
+    .fetch_optional(&state.pool)
+    .await?
+    .unwrap_or_else(|| "open".into());
+    if registration == "closed" {
+        return Err(AppError::Forbidden("registration is closed".into()));
+    }
+    let is_first = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
+        .fetch_one(&state.pool)
+        .await?
+        == 0;
+    let role = if is_first { "admin" } else { "user" };
     let id = new_id();
     let timestamp = now();
     let result = sqlx::query(
-        "INSERT INTO users (id,username,password_hash,created_at,updated_at)
-         VALUES (?,?,?,?,?)",
+        "INSERT INTO users (id,username,password_hash,role,created_at,updated_at)
+         VALUES (?,?,?,?,?,?)",
     )
     .bind(&id)
     .bind(input.username.trim())
     .bind(password_hash_blocking(input.password.clone()).await?)
+    .bind(role)
     .bind(&timestamp)
     .bind(&timestamp)
     .execute(&state.pool)
@@ -240,7 +348,7 @@ pub(crate) async fn login(
     Json(input): Json<Credentials>,
 ) -> Result<Json<SessionResponse>, AppError> {
     let row = sqlx::query_as::<_, (String, String)>(
-        "SELECT id,password_hash FROM users WHERE username = ?",
+        "SELECT id,password_hash FROM users WHERE username = ? AND status='active'",
     )
     .bind(input.username.trim())
     .fetch_optional(&state.pool)
@@ -256,6 +364,13 @@ pub(crate) async fn create_session(
     pool: &SqlitePool,
     user_id: &str,
 ) -> Result<SessionResponse, AppError> {
+    let row = sqlx::query_as::<_, PrincipalRow>(
+        "SELECT id,username,display_name,role FROM users WHERE id=? AND status='active'",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(AppError::Unauthorized)?;
     let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::new_v4().simple());
     let expires_at = (Utc::now() + Duration::days(30)).to_rfc3339();
     sqlx::query(
@@ -273,6 +388,9 @@ pub(crate) async fn create_session(
     .await?;
     Ok(SessionResponse {
         user_id: user_id.into(),
+        username: row.username,
+        display_name: row.display_name,
+        role: row.role,
         access_token: token,
         expires_at,
     })
@@ -300,13 +418,13 @@ pub(crate) async fn current_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
-    let user_id = authenticated_user_or_agent(&headers, &state).await?;
-    let row = sqlx::query_as::<_, (String, String)>("SELECT id,username FROM users WHERE id = ?")
-        .bind(&user_id)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or(AppError::Unauthorized)?;
+    let principal = authenticated_principal(&headers, &state.pool).await?;
     Ok(Json(
-        serde_json::json!({ "userId": row.0, "username": row.1 }),
+        serde_json::json!({
+            "userId": principal.user_id,
+            "username": principal.username,
+            "displayName": principal.display_name,
+            "role": principal.role,
+        }),
     ))
 }

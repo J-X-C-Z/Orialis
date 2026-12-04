@@ -90,6 +90,7 @@ struct AppState {
 enum AppError {
     BadRequest(String),
     Unauthorized,
+    Forbidden(String),
     Conflict(String),
     ServiceUnavailable(String),
     NotFound,
@@ -111,6 +112,7 @@ impl IntoResponse for AppError {
                 "unauthorized",
                 "valid session required".to_string(),
             ),
+            Self::Forbidden(message) => (StatusCode::FORBIDDEN, "forbidden", message),
             Self::Conflict(message) => (StatusCode::CONFLICT, "conflict", message),
             Self::ServiceUnavailable(message) => (
                 StatusCode::SERVICE_UNAVAILABLE,
