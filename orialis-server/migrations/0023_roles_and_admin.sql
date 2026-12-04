@@ -1,0 +1,112 @@
+-- Roles and administrative controls. Existing accounts keep all data and
+-- become normal users; the first account is promoted to admin so upgrades have
+-- an initial owner instead of requiring an out-of-band SQL edit.
+PRAGMA foreign_keys = OFF;
+
+CREATE TABLE users_new (
+    id TEXT NOT NULL PRIMARY KEY,
+    username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    password_hash TEXT NOT NULL,
+    display_name TEXT,
+    role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0)
+);
+
+INSERT INTO users_new
+    (id,username,password_hash,display_name,created_at,updated_at,version)
+SELECT id,username,password_hash,display_name,created_at,updated_at,version FROM users;
+
+DROP TABLE users;
+ALTER TABLE users_new RENAME TO users;
+
+PRAGMA foreign_keys = ON;
+
+UPDATE users
+SET role = 'admin'
+WHERE id = (SELECT id FROM users ORDER BY created_at, id LIMIT 1);
+
+CREATE INDEX idx_users_role_status ON users(role, status, username);
+
+CREATE TABLE admin_settings (
+    singleton INTEGER NOT NULL PRIMARY KEY CHECK (singleton = 1),
+    registration TEXT NOT NULL DEFAULT 'open'
+        CHECK (registration IN ('open', 'invite', 'closed')),
+    oidc_enabled INTEGER NOT NULL DEFAULT 0 CHECK (oidc_enabled IN (0, 1)),
+    oidc_issuer TEXT NOT NULL DEFAULT '',
+    oidc_client_id TEXT NOT NULL DEFAULT '',
+    oidc_client_secret_hash TEXT NOT NULL DEFAULT '',
+    conversation_retention_days INTEGER NOT NULL DEFAULT 7
+        CHECK (conversation_retention_days >= 1),
+    attachment_max_mb INTEGER NOT NULL DEFAULT 20 CHECK (attachment_max_mb >= 1),
+    publisher_token_hash TEXT NOT NULL DEFAULT '',
+    publisher_token_hint TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+INSERT INTO admin_settings (singleton) VALUES (1);
+
+CREATE TABLE announcements (
+    id TEXT NOT NULL PRIMARY KEY,
+    title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+    body TEXT NOT NULL CHECK (length(trim(body)) > 0),
+    level TEXT NOT NULL DEFAULT 'info' CHECK (level IN ('info', 'warning')),
+    starts_at TEXT,
+    ends_at TEXT,
+    published INTEGER NOT NULL DEFAULT 0 CHECK (published IN (0, 1)),
+    version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE INDEX idx_announcements_published_window
+    ON announcements(published, starts_at, ends_at, updated_at);
+
+CREATE TABLE admin_audit (
+    id TEXT NOT NULL PRIMARY KEY,
+    at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    actor_id TEXT,
+    actor_name TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0)
+);
+
+CREATE INDEX idx_admin_audit_actor ON admin_audit(actor_id, at);
+CREATE INDEX idx_admin_audit_action ON admin_audit(action, at);
+
+CREATE TABLE user_hub_policies (
+    user_id TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    account_id TEXT,
+    permission TEXT NOT NULL CHECK (permission IN ('read', 'none')),
+    version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (user_id, platform, account_id)
+);
+
+CREATE TABLE mcp_tokens (
+    id TEXT NOT NULL PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
+    expires_at TEXT,
+    revoked_at TEXT,
+    last_used_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
+    FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+);
+
+CREATE INDEX idx_mcp_tokens_user_active
+    ON mcp_tokens(user_id, revoked_at, expires_at);
