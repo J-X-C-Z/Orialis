@@ -19,6 +19,17 @@ import {
   occursOn,
 } from "./calendar";
 import { renderWorkspace } from "./workspace";
+import { renderAdmin } from "./admin";
+import { icon, haloMark, haloArt } from "./icons";
+import { applyTheme, setTheme, themePreference, type ThemePreference } from "./theme";
+import { dayDial } from "./dial";
+
+interface Session {
+  username?: string;
+  displayName?: string;
+  role?: string;
+}
+applyTheme();
 import { AutoSync } from "./auto-sync";
 
 const app = document.querySelector<HTMLElement>("#app")!;
@@ -50,10 +61,40 @@ function auth() {
   autoSync = undefined;
   refreshCurrentPage = undefined;
   renderVersion++;
-  app.innerHTML = `<main class="login"><section class="login-intro"><div class="brand-mark">O</div><h1>Orialis</h1><p class="lead">给每一天，留出从容。</p><p>在任务、项目与日程之间，找到自己的节奏。</p><div class="login-preview"><span>计划清晰，行动专注</span><i></i><i></i><i></i></div></section><section class="login-form"><h2>使用统一账号</h2><p class="muted">使用统一账号登录，继续你的安排。</p><button class="primary" type="button" id="oidc-login">使用统一账号登录</button><p class="muted small">登录失败时，请重试统一账号登录。</p><p class="muted small">登录状态仅保存在当前浏览器会话中。</p></section></main>`;
+  app.innerHTML = `<main class="login"><section class="login-sky" aria-hidden="true"><div class="login-orbit">${haloArt()}</div></section><section class="login-panel"><div class="login-brand">${haloMark(36)}<span>Orialis</span></div><h1>给每一天，留出从容。</h1><p class="login-lead">日程、任务、项目和你的助手，都在这里。</p><button class="primary large" type="button" id="oidc-login">使用统一账号登录</button><p class="muted small">登录失败时，请重试统一账号登录。登录状态只保存在当前标签页，关闭后结束。</p></section></main>`;
   app.querySelector<HTMLButtonElement>("#oidc-login")!.onclick = () => void startOidc(false);
 }
-async function shell() {
+const pages: Array<[string, string, string]> = [
+  ["today", "today", "今天"],
+  ["calendar", "calendar", "日程"],
+  ["tasks", "tasks", "任务"],
+  ["projects", "projects", "项目"],
+  ["chat", "chat", "聊天"],
+];
+const pageTitles: Record<string, string> = {
+  calendar: "日程",
+  today: "今天",
+  tasks: "任务",
+  projects: "项目",
+  chat: "聊天",
+  admin: "管理后台",
+};
+function themeSwitch() {
+  const current = themePreference();
+  return `<div class="theme-switch" role="group" aria-label="外观">${(
+    [
+      ["system", "auto", "跟随系统"],
+      ["light", "sun", "浅色"],
+      ["dark", "moon", "深色"],
+    ] as const
+  )
+    .map(
+      ([value, glyph, label]) =>
+        `<button type="button" data-theme-choice="${value}" aria-pressed="${current === value}" title="${label}" aria-label="${label}">${icon(glyph, 16)}</button>`,
+    )
+    .join("")}</div>`;
+}
+async function shell(session: Session = {}) {
   autoSync?.dispose();
   autoSync = new AutoSync(
     async () => { await refreshCurrentPage?.(); },
@@ -62,20 +103,33 @@ async function shell() {
       !document.activeElement?.matches("input, textarea, select, [contenteditable]"),
   );
   autoSync.start();
-  app.innerHTML = `<div class="app-shell"><aside class="sidebar"><a class="brand" href="#calendar"><span class="brand-mark">O</span>Orialis</a><p class="sidebar-caption">你的生活，有条不紊</p><nav aria-label="主导航">${[
-    ["today", "◉", "今天"],
-    ["calendar", "▦", "日程"],
-    ["tasks", "✓", "任务"],
-    ["projects", "▱", "项目"],
-    ["chat", "◌", "聊天"],
-  ]
+  const isAdmin = session.role === "admin";
+  if (page === "admin" && !isAdmin) page = "calendar";
+  const name = session.displayName || session.username || "";
+  app.innerHTML = `<div class="app-shell"><aside class="rail"><a class="brand" href="#" data-home>${haloMark(30)}<span>Orialis</span></a><nav class="rail-nav" aria-label="主导航">${pages
     .map(
-      ([id, icon, label]) =>
-        `<button data-page="${id}"><span aria-hidden="true">${icon}</span>${label}</button>`,
+      ([id, glyph, label]) =>
+        `<button type="button" data-page="${id}">${icon(glyph)}<span>${label}</span></button>`,
     )
-    .join(
-      "",
-    )}</nav><div class="sidebar-bottom"><div class="timezone">本地时区<br><strong>${e(Intl.DateTimeFormat().resolvedOptions().timeZone)}</strong></div><button id="oidc-bind">绑定统一账号</button><button id="logout">退出登录</button></div></aside><main class="main"><header class="topbar"><div><p class="eyebrow">让时间回到自己手里</p><h1 id="page-title">日程</h1></div><span class="today-label">${e(new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "long" }).format(new Date()))}</span></header><section id="content" aria-live="polite"></section></main></div>`;
+    .join("")}${
+    isAdmin
+      ? `<p class="rail-group">管理</p><button type="button" data-page="admin">${icon("admin")}<span>管理后台</span></button>`
+      : ""
+  }</nav><div class="rail-foot">${themeSwitch()}<div class="rail-account">${name ? `<strong>${e(name)}</strong>` : ""}<span>${e(Intl.DateTimeFormat().resolvedOptions().timeZone)}</span></div><button type="button" class="rail-action" id="oidc-bind">${icon("link", 18)}<span>绑定统一账号</span></button><button type="button" class="rail-action" id="logout">${icon("logout", 18)}<span>退出登录</span></button></div></aside><main class="main"><header class="page-head"><h1 id="page-title">日程</h1><p class="page-date">${e(new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "long" }).format(new Date()))}</p></header><section id="content" aria-live="polite"></section></main></div>`;
+  app.querySelector<HTMLAnchorElement>("[data-home]")!.onclick = (event) => {
+    event.preventDefault();
+    page = "today";
+    void render();
+  };
+  app.querySelectorAll<HTMLButtonElement>("[data-theme-choice]").forEach(
+    (button) =>
+      (button.onclick = () => {
+        setTheme(button.dataset.themeChoice as ThemePreference);
+        app
+          .querySelectorAll<HTMLButtonElement>("[data-theme-choice]")
+          .forEach((b) => b.setAttribute("aria-pressed", String(b === button)));
+      }),
+  );
   app.querySelectorAll<HTMLButtonElement>("[data-page]").forEach(
     (button) =>
       (button.onclick = () => {
@@ -110,16 +164,9 @@ async function render() {
     .forEach((el) =>
       el.classList.toggle("active", (el as HTMLElement).dataset.page === page),
     );
-  app.querySelector("#page-title")!.textContent = (
-    {
-      calendar: "日程",
-      today: "今天",
-      tasks: "任务",
-      projects: "项目",
-      chat: "聊天",
-    } as Record<string, string>
-  )[page];
-  root.innerHTML = '<p class="empty">正在读取你的安排…</p>';
+  app.querySelector("#page-title")!.textContent = pageTitles[page];
+  root.dataset.page = page;
+  root.innerHTML = '<p class="loading">正在读取你的安排…</p>';
   try {
     if (page === "calendar" || page === "today") {
       const items = await list<Schedule>("/schedules");
@@ -131,6 +178,14 @@ async function render() {
         return;
       }
       calendar(root);
+    } else if (page === "admin") {
+      const isolated = document.createElement("div");
+      root.replaceChildren(isolated);
+      await renderAdmin(isolated, {
+        onRefresh: (refresh) => {
+          if (version === renderVersion) refreshCurrentPage = refresh;
+        },
+      });
     } else {
       const isolated = document.createElement("div");
       root.replaceChildren(isolated);
@@ -149,7 +204,7 @@ async function render() {
   } catch (error) {
     if (version !== renderVersion) return;
     refreshCurrentPage = render;
-    root.innerHTML = `<div class="empty"><p role="alert">${e(errorText(error))}</p><button id="retry">重试</button><button id="relogin">重新登录</button></div>`;
+    root.innerHTML = `<div class="empty error-state"><p role="alert">${e(errorText(error))}</p><div class="actions"><button class="primary" id="retry">重试</button><button class="secondary" id="relogin">重新登录</button></div></div>`;
     root.querySelector<HTMLButtonElement>("#retry")!.onclick = () =>
       void render();
     root.querySelector<HTMLButtonElement>("#relogin")!.onclick = () => {
@@ -167,7 +222,8 @@ async function today(root: HTMLElement) {
   const due = tasks.filter(
     (t) => !t.completed && t.due && t.due <= dateKey(new Date()),
   );
-  root.innerHTML = `<div class="day-intro"><h2>把注意力留给当下。</h2><p class="muted">今天有 ${events.length} 项日程，${due.length} 项待处理任务。</p></div><div class="today-columns"><section><h2>今天的日程</h2>${events.map(card).join("") || '<p class="empty">今天还没有安排，留一些时间给自己。</p>'}</section><section><h2>需要关注</h2>${due.map((t) => `<div class="list-row"><div><strong>${e(t.title)}</strong><p class="muted">${e(t.due)} ${e(t.dueTime)}</p></div><button data-complete="${e(t.id)}">完成</button></div>`).join("") || '<p class="empty">没有到期任务。</p>'}</section></div>`;
+  const open = tasks.filter((t) => !t.completed).length;
+  root.innerHTML = `<div class="today-layout"><section class="dial-panel" aria-label="今天的时间分布">${dayDial(events, new Date())}<p class="dial-summary">今天有 <strong>${events.length}</strong> 项日程，<strong>${due.length}</strong> 项待处理任务。</p><p class="muted small">共 ${open} 项未完成任务</p></section><section class="today-column"><header class="section-head"><h2>今天的日程</h2><span class="count">${events.length}</span></header><div class="timeline">${events.map(card).join("") || '<p class="empty">今天还没有安排，留一些时间给自己。</p>'}</div></section><section class="today-column"><header class="section-head"><h2>需要关注</h2><span class="count">${due.length}</span></header><div class="due-list">${due.map((t) => `<div class="due-row"><div><strong>${e(t.title)}</strong><p class="muted small">${t.due! < dateKey(new Date()) ? '<span class="pill overdue">已逾期</span>' : ""}${e(t.due)} ${e(t.dueTime)}</p></div><button class="secondary" data-complete="${e(t.id)}">完成</button></div>`).join("") || '<p class="empty">没有到期任务。</p>'}</div></section></div>`;
   bindEvents(root);
   root.querySelectorAll<HTMLButtonElement>("[data-complete]").forEach(
     (button) =>
@@ -188,7 +244,7 @@ async function today(root: HTMLElement) {
   );
 }
 function card(item: Schedule) {
-  return `<button class="event-card ${item.important ? "important" : ""}" data-event="${e(item.id)}"><span class="event-time">${e(eventTime(item))}</span><strong>${e(item.title)}</strong>${item.location ? `<span class="event-location">${e(item.location)}</span>` : ""}${dateKey(new Date(item.startAt)) !== dateKey(new Date(Date.parse(item.endAt) - 1)) ? '<span class="small">跨天日程</span>' : ""}</button>`;
+  return `<button class="event-card ${item.important ? "important" : ""} ${item.allDay ? "all-day" : ""}" data-event="${e(item.id)}"><span class="event-time">${e(eventTime(item))}</span><strong class="event-title">${e(item.title)}</strong>${item.location ? `<span class="event-location">${icon("pin", 13)}${e(item.location)}</span>` : ""}${dateKey(new Date(item.startAt)) !== dateKey(new Date(Date.parse(item.endAt) - 1)) ? '<span class="event-flag">跨天日程</span>' : ""}</button>`;
 }
 function bindEvents(root: HTMLElement) {
   root
@@ -207,7 +263,7 @@ function calendar(root: HTMLElement) {
       .includes(query.toLowerCase()),
   );
   const todayKey = dateKey(new Date());
-  root.innerHTML = `<div class="calendar-toolbar"><div class="date-navigation"><h2>${anchor.getFullYear()} 年 ${anchor.getMonth() + 1} 月</h2><button class="icon" id="previous" aria-label="上一${view === "month" ? "月" : "周"}">‹</button><button class="icon" id="next" aria-label="下一${view === "month" ? "月" : "周"}">›</button><button id="today">今天</button></div><div class="toolbar-controls"><div class="segmented" aria-label="日历视图">${[
+  root.innerHTML = `<div class="calendar-toolbar"><div class="date-navigation"><h2>${anchor.getFullYear()} 年 ${anchor.getMonth() + 1} 月</h2><div class="stepper"><button class="icon" id="previous" aria-label="上一${view === "month" ? "月" : "周"}">${icon("left", 18)}</button><button id="today">今天</button><button class="icon" id="next" aria-label="下一${view === "month" ? "月" : "周"}">${icon("right", 18)}</button></div></div><div class="toolbar-controls"><div class="segmented" aria-label="日历视图">${[
     ["week", "周"],
     ["month", "月"],
     ["agenda", "列表"],
@@ -218,7 +274,7 @@ function calendar(root: HTMLElement) {
     )
     .join(
       "",
-    )}</div><button class="primary" id="create">＋ 新建日程</button></div></div><div class="calendar-subbar"><span class="muted">${fmt.format(days[0])} — ${fmt.format(days.at(-1)!)}</span><label class="search-label"><span>搜索日程</span><input id="search" type="search" placeholder="标题、地点或备注" value="${e(query)}"></label><button id="refresh">刷新</button></div>${
+    )}</div><button class="primary" id="create">${icon("plus", 18)}新建日程</button></div></div><div class="calendar-subbar"><span class="muted">${fmt.format(days[0])} — ${fmt.format(days.at(-1)!)}</span><label class="search-label">${icon("search", 16)}<span class="visually-hidden">搜索日程</span><input id="search" type="search" placeholder="搜索标题、地点或备注" value="${e(query)}"></label><button class="secondary" id="refresh">${icon("refresh", 16)}刷新</button></div>${
     view === "agenda"
       ? `<div class="agenda">${days
           .map(
@@ -245,7 +301,7 @@ function calendar(root: HTMLElement) {
                 .map(card)
                 .join(
                   "",
-                )}</div><button class="add-in-day" data-date="${dateKey(day)}" aria-label="在 ${dateKey(day)} 添加日程">＋</button></section>`,
+                )}</div><button class="add-in-day" data-date="${dateKey(day)}" aria-label="在 ${dateKey(day)} 添加日程">${icon("plus", 16)}</button></section>`,
           )
           .join("")}</div></div>`
   }<footer class="calendar-footer"><span><i class="legend-dot"></i> 日常安排 <i class="legend-dot important"></i> 重要日程</span><span>重复安排会保存为独立日程，时间按本地时区显示。</span></footer>`;
@@ -493,16 +549,19 @@ if (oidcResult === "#oidc-complete" || oidcResult === "#oidc-error") {
   history.replaceState(null, "", location.pathname);
   if (oidcResult === "#oidc-error") {
     if (hasSession()) {
-      request("/auth/session").then(shell).catch(() => { setToken(""); auth(); });
+      request<Session>("/auth/session").then(shell).catch(() => { setToken(""); auth(); });
     } else auth();
     notify("统一账号登录或绑定失败，请确认账号已绑定且未与其他账号冲突。");
   } else {
     request<{ accessToken: string }>("/auth/oidc/exchange", "POST", {})
-      .then((session) => { setToken(session.accessToken); return shell(); })
+      .then(async (session) => {
+        setToken(session.accessToken);
+        return shell(await request<Session>("/auth/session").catch(() => ({})));
+      })
       .catch((error) => { auth(); notify(errorText(error)); });
   }
 } else if (hasSession()) {
-  request("/auth/session")
+  request<Session>("/auth/session")
     .then(shell)
     .catch((error) => {
       if (

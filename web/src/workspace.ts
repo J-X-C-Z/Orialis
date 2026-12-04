@@ -1,6 +1,7 @@
 import { list, request, type Project, type ProjectSummary, type Task } from "./api";
 import { dialog, errorText, escape, notify, submitting } from "./ui";
 import { renderChat } from "./chat";
+import { icon } from "./icons";
 import { filterTasks, isOverdue, type TaskFilters } from "./task-view";
 
 type Page = "tasks" | "projects" | "chat";
@@ -192,11 +193,10 @@ function taskRows(tasks: Task[], projects: Project[]): string {
   const names = new Map(projects.map((project) => [project.id, project.name]));
   return `<div class="workspace-list">${tasks
     .map(
-      (task) => `<article class="list-row" data-task="${escape(task.id)}">
+      (task) => `<article class="list-row task-row${task.completed ? " done" : ""}" data-task="${escape(task.id)}">
     <label class="task-check"><input type="checkbox" data-complete="${escape(task.id)}"${checked(task.completed)} aria-label="${task.completed ? "标记未完成" : "标记完成"}：${escape(task.title)}"></label>
     <div class="task-main"><strong class="${task.completed ? "muted" : ""}">${escape(task.title)}</strong>
-      <div class="muted">${escape(dateLabel(task.due, task.dueTime))}${task.projectId && names.has(task.projectId) ? ` · ${escape(names.get(task.projectId))}` : ""}</div>
-      <div>${isOverdue(task) ? '<span class="pill overdue">已逾期</span>' : ""}${task.important ? '<span class="pill">重要</span>' : ""}${task.urgent ? '<span class="pill">紧急</span>' : ""}</div>
+      <div class="task-meta"><span class="muted">${escape(dateLabel(task.due, task.dueTime))}</span>${task.projectId && names.has(task.projectId) ? `<span class="project-chip">${escape(names.get(task.projectId))}</span>` : ""}${isOverdue(task) ? '<span class="pill overdue">已逾期</span>' : ""}${task.important ? '<span class="pill important">重要</span>' : ""}${task.urgent ? '<span class="pill urgent">紧急</span>' : ""}</div>
     </div>
     <div class="actions"><button class="secondary" type="button" data-edit-task="${escape(task.id)}">编辑</button><button class="secondary" type="button" data-delete-task="${escape(task.id)}">删除</button></div>
   </article>`,
@@ -205,9 +205,9 @@ function taskRows(tasks: Task[], projects: Project[]): string {
 }
 
 async function renderTasks(root: HTMLElement, projectId = "", options: WorkspaceOptions = {}): Promise<void> {
-  root.innerHTML = `<div class="toolbar"><p class="muted">查看进度、截止日期和项目归属。</p><div class="actions"><button class="secondary" type="button" data-refresh>刷新</button><button class="primary" type="button" data-new-task disabled>新建任务</button></div></div>
+  root.innerHTML = `<div class="toolbar"><p class="muted">查看进度、截止日期和项目归属。</p><div class="actions"><button class="secondary" type="button" data-refresh>${icon("refresh", 16)}刷新</button><button class="primary" type="button" data-new-task disabled>${icon("plus", 18)}新建任务</button></div></div>
     <div class="task-filters">
-      <label class="field task-search">搜索任务<input type="search" data-query placeholder="标题、备注或项目名称"></label>
+      <label class="field task-search"><span class="visually-hidden">搜索任务</span><span class="search-label">${icon("search", 16)}<input type="search" data-query placeholder="搜索标题、备注或项目名称"></span></label>
       <label class="field">完成状态<select data-filter="status"><option value="all">全部状态</option><option value="open">未完成</option><option value="completed">已完成</option></select></label>
       <label class="field">所属项目<select data-filter="projectId"><option value="">全部项目</option><option value="none">未关联项目</option></select></label>
       <label class="field">截止范围<select data-filter="due"><option value="all">全部日期</option><option value="overdue">已逾期</option><option value="today">今天到期</option><option value="upcoming">今天之后</option><option value="undated">无截止日期</option></select></label>
@@ -295,7 +295,7 @@ async function renderTasks(root: HTMLElement, projectId = "", options: Workspace
 
 async function renderProjects(root: HTMLElement, options: WorkspaceOptions = {}): Promise<void> {
   options.onRefresh?.(() => renderProjects(root, options));
-  root.innerHTML = `<div class="toolbar"><div><p class="muted">把目标、截止日期和行动项放在一起。</p></div><div class="actions"><button class="secondary" type="button" data-refresh-projects>刷新</button><button class="primary" type="button" data-new-project>新建项目</button></div></div><div data-content><p class="muted">正在加载项目…</p></div>`;
+  root.innerHTML = `<div class="toolbar"><div><p class="muted">把目标、截止日期和行动项放在一起。</p></div><div class="actions"><button class="secondary" type="button" data-refresh-projects>${icon("refresh", 16)}刷新</button><button class="primary" type="button" data-new-project>${icon("plus", 18)}新建项目</button></div></div><div data-content><p class="muted">正在加载项目…</p></div>`;
   root
     .querySelector("[data-new-project]")!
     .addEventListener(
@@ -315,8 +315,8 @@ async function renderProjects(root: HTMLElement, options: WorkspaceOptions = {})
           .map(
             (
               project,
-            ) => `<article class="project-card" data-project="${escape(project.id)}">
-      <div class="toolbar"><div><h2>${escape(project.name)}</h2><span class="pill">${escape(({ active: "进行中", completed: "已完成", archived: "已归档" } as Record<string, string>)[project.status] ?? project.status)}</span></div><div class="actions"><button class="secondary" type="button" data-edit-project="${escape(project.id)}">编辑</button><button class="secondary" type="button" data-delete-project="${escape(project.id)}">删除</button></div></div>
+            ) => `<article class="project-card status-${escape(project.status)}" data-project="${escape(project.id)}"${project.color && /^#[0-9a-f]{3,8}$/i.test(project.color) ? ` style="--project:${project.color}"` : ""}>
+      <div class="project-head"><div><h2>${escape(project.name)}</h2><span class="pill">${escape(({ active: "进行中", completed: "已完成", archived: "已归档" } as Record<string, string>)[project.status] ?? project.status)}</span></div><div class="actions"><button class="secondary" type="button" data-edit-project="${escape(project.id)}">编辑</button><button class="secondary" type="button" data-delete-project="${escape(project.id)}">删除</button></div></div>
       ${project.goal ? `<p>${escape(project.goal)}</p>` : ""}${project.description ? `<p class="muted">${escape(project.description)}</p>` : ""}
       <p class="muted">截止：${escape(project.due ?? "未设置")}</p>
       <div data-progress><p class="muted small">正在读取进度…</p></div>

@@ -5,7 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#E9EEF4" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <title>Orialis · 安排你的每一天</title>
+    <title>Orialis</title>
+    <script>
+      try {
+        const theme = localStorage.getItem("orialis.theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
   </head>
   <body>
     <div id="app"></div>

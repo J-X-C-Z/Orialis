@@ -1,3 +1,4 @@
+import { icon } from "./icons";
 export function escape(value: unknown): string {
   return String(value ?? "").replace(
     /[&<>"']/g,
@@ -17,7 +18,7 @@ export function notify(message: string) {
 }
 export function dialog(title: string, content: string): HTMLDialogElement {
   const element = document.createElement("dialog");
-  element.innerHTML = `<header class="dialog-header"><h2>${escape(title)}</h2><button type="button" class="icon close" aria-label="关闭">×</button></header>${content}`;
+  element.innerHTML = `<header class="dialog-header"><h2>${escape(title)}</h2><button type="button" class="icon close" aria-label="关闭">${icon("close", 18)}</button></header>${content}`;
   document.body.append(element);
   element
     .querySelector(".close")!
