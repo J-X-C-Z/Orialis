@@ -4,6 +4,7 @@ pub mod protocol;
 pub mod ws;
 
 use protocol::GatewayMessage;
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
@@ -46,6 +47,7 @@ pub(crate) const SERVER_CAPABILITIES: &[&str] = &[
     "artifact.failed",
     "cron_delivery",
     "proactive_delivery",
+    "tool.bridge",
 ];
 
 pub(crate) fn server_hello_ack() -> protocol::GatewayMessage {
@@ -269,6 +271,80 @@ impl AgentRegistry {
                 platform: connection.platform.clone(),
             })
             .collect()
+    }
+
+    /// Ask every online agent for its current host-tool schemas. A failed or
+    /// slow device is omitted; the MCP bridge never blocks a whole list on one
+    /// stale connection.
+    pub(crate) async fn tool_schemas_for_user(&self, user_id: &str) -> Vec<(String, Vec<Value>)> {
+        let mut result = Vec::new();
+        for agent in self.online_agents(user_id).await {
+            if !self
+                .supports_for_user(user_id, &agent.device_id, "tool.bridge")
+                .await
+            {
+                continue;
+            }
+            let request_id = format!("mcp-tools-{}", uuid::Uuid::new_v4());
+            let Ok(receiver) = self
+                .send_request_for_user(
+                    user_id,
+                    Some(&agent.device_id),
+                    GatewayMessage::ToolList {
+                        version: protocol::PROTOCOL_VERSION,
+                        request_id,
+                    },
+                )
+                .await
+            else {
+                continue;
+            };
+            if let Ok(Ok(GatewayMessage::ToolListResult { tools, .. })) =
+                tokio::time::timeout(Duration::from_secs(5), receiver).await
+            {
+                result.push((agent.device_id, tools));
+            }
+        }
+        result
+    }
+
+    pub(crate) async fn call_agent_tool(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        tool: &str,
+        arguments: Value,
+        conversation_id: &str,
+    ) -> Result<Value, String> {
+        let request_id = format!("mcp-call-{}", uuid::Uuid::new_v4());
+        let receiver = self
+            .send_request_for_user(
+                user_id,
+                Some(device_id),
+                GatewayMessage::ToolCall {
+                    version: protocol::PROTOCOL_VERSION,
+                    request_id,
+                    conversation_id: conversation_id.to_owned(),
+                    tool: tool.to_owned(),
+                    arguments,
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let message = tokio::time::timeout(Duration::from_secs(120), receiver)
+            .await
+            .map_err(|_| "agent tool call timed out".to_string())?
+            .map_err(|_| "agent connection closed before tool result".to_string())?;
+        match message {
+            GatewayMessage::ToolResult {
+                result: Some(result),
+                ..
+            } => Ok(result),
+            GatewayMessage::ToolResult {
+                error: Some(error), ..
+            } => Err(error),
+            _ => Err("agent returned an unexpected tool response".into()),
+        }
     }
 
     pub(crate) async fn send_request(
@@ -626,6 +702,7 @@ impl AgentRegistry {
     /// Queue a structured event for a device and assign its server sequence.
     /// Current callers may still use the durable message queue; this method is
     /// the transport hook for future server-originated session/tool events.
+    #[allow(dead_code)]
     pub(crate) async fn send_event_for_user(
         &self,
         user_id: &str,

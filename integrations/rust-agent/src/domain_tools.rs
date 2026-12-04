@@ -970,13 +970,13 @@ fn validate_domain(kind: &str, method: &str, args: &Value) -> Result<()> {
             }
         }
     }
-    if kind == "schedule"
-        && let Some(description) = args["description"].as_str()
-    {
-        ensure!(
-            AGENDA.find_iter(description).take(2).count() < 2,
-            "split_required: description contains multiple date/time agenda entries. Create one event per activity and time slot, each with its own title, startAt/endAt and location; keep only that event's details in description. Ask for missing times; do not invent them."
-        );
+    if kind == "schedule" {
+        if let Some(description) = args["description"].as_str() {
+            ensure!(
+                AGENDA.find_iter(description).take(2).count() < 2,
+                "split_required: description contains multiple date/time agenda entries. Create one event per activity and time slot, each with its own title, startAt/endAt and location; keep only that event's details in description. Ask for missing times; do not invent them."
+            );
+        }
     }
     Ok(())
 }

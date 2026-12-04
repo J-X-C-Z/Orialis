@@ -377,6 +377,7 @@ fn capabilities(
         "reconnect",
         "device_auth",
         "memory.analyze",
+        "tool.bridge",
     ]
     .map(str::to_owned)
     .to_vec();
@@ -1443,6 +1444,26 @@ async fn connection(a: &Args, services: &Services) -> Result<()> {
                 let _=tx.send(reply).await;None
             });
         }else{ws.send(Message::Text(serde_json::to_string(&json!({"version":1,"type":"session.reply","request_id":id,"conversation_id":conv,"status":"unknown","message":"Session context disabled or control queue busy"}))?.into())).await?;}
+     },
+     "tool.list"=>{
+        let id=wire::text(&frame,"request_id")?.to_owned();
+        let response=json!({"version":1,"type":"tool.list.result","request_id":id,"tools":services.core.tool_schemas()});
+        ws.send(Message::Text(serde_json::to_string(&response)?.into())).await?;
+     },
+     "tool.call"=>{
+        let id=wire::text(&frame,"request_id")?.to_owned();
+        let tool=wire::text(&frame,"tool")?.to_owned();
+        let conv=wire::text(&frame,"conversation_id")?.to_owned();
+        let args=frame.get("arguments").cloned().unwrap_or_else(||json!({}));
+        let core=services.core.clone();let tx=tx.clone();
+        jobs.spawn(async move{
+            let context=TurnContext{session_id:wire::digest(&conv),conversation_id:conv,input_id:id.clone()};
+            let response=match core.execute_host_tool(&tool,args,&context).await{
+                Ok(result)=>json!({"version":1,"type":"tool.result","request_id":id,"result":result}),
+                Err(error)=>json!({"version":1,"type":"tool.result","request_id":id,"error":error.to_string().chars().take(4000).collect::<String>()}),
+            };
+            let _=tx.send(response).await;None
+        });
      },
      "message.send"=>{let id=wire::text(&frame,"message_id")?.to_owned();let mut claim=j.claim(&format!("chat:{id}"),&frame).await;
       if services.core.supports_session_context() && matches!(&claim,Ok((state,None)) if state=="uncertain") {

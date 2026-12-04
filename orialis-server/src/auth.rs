@@ -183,6 +183,28 @@ pub(crate) async fn authenticated_principal(
             return Ok(principal.into());
         }
     }
+    if let Some(token) = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token)
+        .filter(|token| !token.is_empty())
+    {
+        let bootstrap = std::env::var("ORIALIS_MCP_BOOTSTRAP_TOKEN")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        if bootstrap.as_deref() == Some(token) {
+            let admin = sqlx::query_as::<_, PrincipalRow>(
+                "SELECT id,username,display_name,role FROM users
+                 WHERE role='admin' AND status='active' ORDER BY created_at,id LIMIT 1",
+            )
+            .fetch_optional(pool)
+            .await?
+            .ok_or(AppError::Unauthorized)?;
+            return Ok(admin.into());
+        }
+    }
     if !config::development_device_auth_enabled() {
         return Err(AppError::Unauthorized);
     }

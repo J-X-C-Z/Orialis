@@ -4,9 +4,12 @@ mod attachments;
 mod auth;
 #[cfg(test)]
 mod admin_tests;
+#[cfg(test)]
+mod mcp_tests;
 mod calendar;
 mod config;
 mod health;
+mod mcp;
 mod mobile_realtime;
 mod memory_analysis;
 mod memory_records;
@@ -17,6 +20,10 @@ mod oidc;
 mod projects;
 mod sync;
 mod tasks;
+
+#[allow(dead_code)]
+#[path = "../../integrations/rust-agent/src/domain_tools.rs"]
+mod agent_domain_tools;
 // Experimental platform storage helper. Compiled with the server crate, but
 // currently has no production caller and protects no route.
 #[allow(dead_code)]
@@ -403,6 +410,7 @@ async fn main() {
         .route("/api/v1/capabilities", get(health::capabilities))
         .merge(auth_router())
         .merge(admin::router())
+        .merge(mcp::router())
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/tasks/{id}", patch(update_task).delete(delete_task))
         .route("/api/v1/projects", get(list_projects).post(create_project))

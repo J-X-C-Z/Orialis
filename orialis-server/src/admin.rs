@@ -165,23 +165,18 @@ async fn overview(
             "SELECT COUNT(*) FROM nodes WHERE revoked_at IS NULL",
         )
         .await?;
-    let devices_online = state
-        .agent
-        .online_agents_all()
-        .await
-        .len() as i64
+    let devices_online = state.agent.online_agents_all().await.len() as i64
         + sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM nodes WHERE revoked_at IS NULL AND presence_state='online'",
         )
         .fetch_one(&state.pool)
         .await?;
     let conversations = count(&state.pool, "SELECT COUNT(*) FROM conversations").await?;
-    let messages24h = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM messages WHERE created_at>=?",
-    )
-    .bind((Utc::now() - Duration::hours(24)).to_rfc3339())
-    .fetch_one(&state.pool)
-    .await?;
+    let messages24h =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages WHERE created_at>=?")
+            .bind((Utc::now() - Duration::hours(24)).to_rfc3339())
+            .fetch_one(&state.pool)
+            .await?;
     let database_bytes = database_bytes(&state.pool).await?;
     let uploads_bytes = directory_bytes(state.upload_dir.clone()).await;
     let (last_published_at, last_failure_at) = news_summary(&state.pool).await?;
@@ -347,7 +342,9 @@ async fn list_users(
     if has_more {
         items.truncate(limit as usize);
     }
-    let next_cursor = has_more.then(|| items.last().map(|user| user.id.clone())).flatten();
+    let next_cursor = has_more
+        .then(|| items.last().map(|user| user.id.clone()))
+        .flatten();
     Ok(Json(UserList {
         items,
         next_cursor,
@@ -385,7 +382,13 @@ async fn create_user(
     .bind(&id)
     .bind(input.username.trim())
     .bind(auth::password_hash_blocking(input.password).await?)
-    .bind(input.display_name.as_deref().map(str::trim).filter(|v| !v.is_empty()))
+    .bind(
+        input
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+    )
     .bind(&role)
     .bind(&timestamp)
     .bind(&timestamp)
@@ -406,7 +409,10 @@ async fn create_user(
         format!("created {}", input.username.trim()),
     )
     .await?;
-    Ok((StatusCode::CREATED, Json(fetch_user(&state.pool, &id).await?)))
+    Ok((
+        StatusCode::CREATED,
+        Json(fetch_user(&state.pool, &id).await?),
+    ))
 }
 
 async fn fetch_user(pool: &SqlitePool, id: &str) -> Result<AdminUser, AppError> {
@@ -453,11 +459,13 @@ async fn update_user(
     }
     let role = input.role.unwrap_or(current.role.clone());
     let status = input.status.unwrap_or(current.status.clone());
-    if !matches!(role.as_str(), "user" | "admin") || !matches!(status.as_str(), "active" | "disabled")
+    if !matches!(role.as_str(), "user" | "admin")
+        || !matches!(status.as_str(), "active" | "disabled")
     {
         return Err(AppError::BadRequest("invalid role or status".into()));
     }
-    if (current.role == "admin" && role != "admin") || (current.role == "admin" && status != "active")
+    if (current.role == "admin" && role != "admin")
+        || (current.role == "admin" && status != "active")
     {
         let others = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM users WHERE role='admin' AND status='active' AND id<>?",
@@ -527,7 +535,9 @@ async fn delete_user(
 ) -> Result<StatusCode, AppError> {
     let actor = auth::require_admin(&headers, &state).await?;
     if actor.user_id == id {
-        return Err(AppError::Conflict("you cannot delete your own account".into()));
+        return Err(AppError::Conflict(
+            "you cannot delete your own account".into(),
+        ));
     }
     let current = fetch_user(&state.pool, &id).await?;
     if current.version != input.base_version {
@@ -576,7 +586,9 @@ async fn reset_password(
 ) -> Result<StatusCode, AppError> {
     let actor = auth::require_admin(&headers, &state).await?;
     if !(8..=128).contains(&input.password.chars().count()) {
-        return Err(AppError::BadRequest("password must be 8-128 characters".into()));
+        return Err(AppError::BadRequest(
+            "password must be 8-128 characters".into(),
+        ));
     }
     let exists = sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM users WHERE id=?)")
         .bind(&id)
@@ -731,14 +743,16 @@ async fn list_devices(
             capabilities: vec![],
         });
     }
-    let nodes = sqlx::query_as::<_, (String, String, String, String, String, Option<String>)>(
-        "SELECT n.device_id,n.account_id,u.username,n.display_name,n.platform,n.last_seen_at
+    let nodes =
+        sqlx::query_as::<_, (String, String, String, String, String, Option<String>, bool)>(
+            "SELECT n.device_id,n.account_id,u.username,n.display_name,n.platform,n.last_seen_at,
+                n.presence_state='online'
          FROM nodes n JOIN users u ON u.id=n.account_id
          WHERE n.revoked_at IS NULL ORDER BY n.created_at DESC",
-    )
-    .fetch_all(&state.pool)
-    .await?;
-    for (device_id, user_id, username, name, platform, last_seen_at) in nodes {
+        )
+        .fetch_all(&state.pool)
+        .await?;
+    for (device_id, user_id, username, name, platform, last_seen_at, online) in nodes {
         items.push(AdminDevice {
             id: device_id,
             user_id,
@@ -746,7 +760,7 @@ async fn list_devices(
             name,
             kind: "node".into(),
             platform,
-            online: false,
+            online,
             last_seen_at,
             capabilities: vec![],
         });
@@ -849,7 +863,12 @@ async fn news_status(
                     value
                         .as_array()
                         .map(|items| items.len() as i64)
-                        .or_else(|| value.get("items").and_then(Value::as_array).map(|items| items.len() as i64))
+                        .or_else(|| {
+                            value
+                                .get("items")
+                                .and_then(Value::as_array)
+                                .map(|items| items.len() as i64)
+                        })
                         .unwrap_or(0)
                 })
                 .unwrap_or(0)
@@ -964,7 +983,9 @@ async fn list_announcements(
     if has_more {
         items.truncate(limit as usize);
     }
-    let next_cursor = has_more.then(|| items.last().map(|item| item.id.clone())).flatten();
+    let next_cursor = has_more
+        .then(|| items.last().map(|item| item.id.clone()))
+        .flatten();
     Ok(Json(AnnouncementList {
         items,
         next_cursor,
@@ -972,9 +993,7 @@ async fn list_announcements(
     }))
 }
 
-async fn public_announcements(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<Value>, AppError> {
+async fn public_announcements(State(state): State<Arc<AppState>>) -> Result<Json<Value>, AppError> {
     let timestamp = now();
     let items = sqlx::query_as::<_, Announcement>(
         "SELECT id,title,body,level,starts_at,ends_at,published,version FROM announcements
@@ -1035,22 +1054,35 @@ async fn create_announcement(
         format!("created {}", input.title.trim()),
     )
     .await?;
-    Ok((StatusCode::CREATED, Json(fetch_announcement(&state.pool, &id).await?)))
+    Ok((
+        StatusCode::CREATED,
+        Json(fetch_announcement(&state.pool, &id).await?),
+    ))
 }
 
 fn validate_announcement(input: &AnnouncementInput) -> Result<(), AppError> {
     if input.title.trim().is_empty() || input.title.len() > 200 {
-        return Err(AppError::BadRequest("title is required (max 200 bytes)".into()));
+        return Err(AppError::BadRequest(
+            "title is required (max 200 bytes)".into(),
+        ));
     }
     if input.body.trim().is_empty() || input.body.len() > 20_000 {
-        return Err(AppError::BadRequest("body is required (max 20000 bytes)".into()));
+        return Err(AppError::BadRequest(
+            "body is required (max 20000 bytes)".into(),
+        ));
     }
-    if input.level.as_deref().is_some_and(|level| !matches!(level, "info" | "warning")) {
+    if input
+        .level
+        .as_deref()
+        .is_some_and(|level| !matches!(level, "info" | "warning"))
+    {
         return Err(AppError::BadRequest("invalid announcement level".into()));
     }
     if let (Some(starts), Some(ends)) = (&input.starts_at, &input.ends_at) {
         if starts > ends {
-            return Err(AppError::BadRequest("startsAt must not be after endsAt".into()));
+            return Err(AppError::BadRequest(
+                "startsAt must not be after endsAt".into(),
+            ));
         }
     }
     Ok(())
@@ -1188,7 +1220,7 @@ struct SettingsRow {
     oidc_enabled: bool,
     oidc_issuer: String,
     oidc_client_id: String,
-    oidc_client_secret_hash: String,
+    oidc_client_secret: String,
     conversation_retention_days: i64,
     attachment_max_mb: i64,
     publisher_token_hash: String,
@@ -1197,7 +1229,7 @@ struct SettingsRow {
 
 async fn settings_row(pool: &SqlitePool) -> Result<SettingsRow, AppError> {
     sqlx::query_as::<_, SettingsRow>(
-        "SELECT registration,oidc_enabled,oidc_issuer,oidc_client_id,oidc_client_secret_hash,
+        "SELECT registration,oidc_enabled,oidc_issuer,oidc_client_id,oidc_client_secret,
                 conversation_retention_days,attachment_max_mb,publisher_token_hash,version
          FROM admin_settings WHERE singleton=1",
     )
@@ -1213,7 +1245,7 @@ fn settings_response(row: SettingsRow) -> SettingsResponse {
             enabled: row.oidc_enabled,
             issuer: row.oidc_issuer,
             client_id: row.oidc_client_id,
-            client_secret_configured: !row.oidc_client_secret_hash.is_empty(),
+            client_secret_configured: !row.oidc_client_secret.is_empty(),
         },
         conversation_retention_days: row.conversation_retention_days,
         attachment_max_mb: row.attachment_max_mb,
@@ -1269,7 +1301,10 @@ async fn update_settings(
         return Err(AppError::BadRequest("invalid registration mode".into()));
     }
     let oidc = input.oidc;
-    let oidc_enabled = oidc.as_ref().and_then(|value| value.enabled).unwrap_or(current.oidc_enabled);
+    let oidc_enabled = oidc
+        .as_ref()
+        .and_then(|value| value.enabled)
+        .unwrap_or(current.oidc_enabled);
     let oidc_issuer = oidc
         .as_ref()
         .and_then(|value| value.issuer.clone())
@@ -1278,12 +1313,12 @@ async fn update_settings(
         .as_ref()
         .and_then(|value| value.client_id.clone())
         .unwrap_or(current.oidc_client_id);
-    let oidc_secret_hash = oidc
+    let oidc_secret = oidc
         .as_ref()
         .and_then(|value| value.client_secret.as_deref())
         .filter(|secret| !secret.is_empty())
-        .map(auth::hash_token)
-        .unwrap_or(current.oidc_client_secret_hash);
+        .map(str::to_owned)
+        .unwrap_or(current.oidc_client_secret);
     let retention = input
         .conversation_retention_days
         .unwrap_or(current.conversation_retention_days);
@@ -1293,7 +1328,7 @@ async fn update_settings(
     }
     let updated = sqlx::query(
         "UPDATE admin_settings
-         SET registration=?,oidc_enabled=?,oidc_issuer=?,oidc_client_id=?,oidc_client_secret_hash=?,
+         SET registration=?,oidc_enabled=?,oidc_issuer=?,oidc_client_id=?,oidc_client_secret=?,
              conversation_retention_days=?,attachment_max_mb=?,updated_at=?,version=version+1
          WHERE singleton=1 AND version=?",
     )
@@ -1301,7 +1336,7 @@ async fn update_settings(
     .bind(oidc_enabled)
     .bind(&oidc_issuer)
     .bind(&oidc_client_id)
-    .bind(&oidc_secret_hash)
+    .bind(&oidc_secret)
     .bind(retention)
     .bind(attachment_mb)
     .bind(now())
@@ -1328,13 +1363,18 @@ async fn rotate_publisher_token(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     let actor = auth::require_admin(&headers, &state).await?;
-    let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
     let hint = format!("…{}", &token[token.len().saturating_sub(4)..]);
     sqlx::query(
-        "UPDATE admin_settings SET publisher_token_hash=?,publisher_token_hint=?,updated_at=?,version=version+1 WHERE singleton=1",
+        "UPDATE admin_settings SET publisher_token_hash=?,publisher_token_hint=?,publisher_user_id=?,updated_at=?,version=version+1 WHERE singleton=1",
     )
     .bind(auth::hash_token(&token))
     .bind(&hint)
+    .bind(&actor.user_id)
     .bind(now())
     .execute(&state.pool)
     .await?;
@@ -1410,7 +1450,9 @@ async fn list_audit(
     if has_more {
         items.truncate(limit as usize);
     }
-    let next_cursor = has_more.then(|| items.last().map(|item| item.id.clone())).flatten();
+    let next_cursor = has_more
+        .then(|| items.last().map(|item| item.id.clone()))
+        .flatten();
     Ok(Json(AuditList {
         items,
         next_cursor,

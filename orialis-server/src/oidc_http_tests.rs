@@ -46,6 +46,7 @@ const SECRET: &str = "isolated-secret-not-a-production-credential";
 struct FakeProvider {
     issuer: String,
     callback: String,
+    #[allow(clippy::type_complexity)]
     codes: Arc<Mutex<HashMap<String, (String, String, String, bool)>>>,
 }
 

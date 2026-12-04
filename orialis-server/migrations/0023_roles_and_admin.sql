@@ -1,28 +1,10 @@
 -- Roles and administrative controls. Existing accounts keep all data and
 -- become normal users; the first account is promoted to admin so upgrades have
 -- an initial owner instead of requiring an out-of-band SQL edit.
-PRAGMA foreign_keys = OFF;
-
-CREATE TABLE users_new (
-    id TEXT NOT NULL PRIMARY KEY,
-    username TEXT NOT NULL COLLATE NOCASE UNIQUE,
-    password_hash TEXT NOT NULL,
-    display_name TEXT,
-    role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
-    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0)
-);
-
-INSERT INTO users_new
-    (id,username,password_hash,display_name,created_at,updated_at,version)
-SELECT id,username,password_hash,display_name,created_at,updated_at,version FROM users;
-
-DROP TABLE users;
-ALTER TABLE users_new RENAME TO users;
-
-PRAGMA foreign_keys = ON;
+ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'
+    CHECK (role IN ('user', 'admin'));
+ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'
+    CHECK (status IN ('active', 'disabled'));
 
 UPDATE users
 SET role = 'admin'
@@ -37,11 +19,12 @@ CREATE TABLE admin_settings (
     oidc_enabled INTEGER NOT NULL DEFAULT 0 CHECK (oidc_enabled IN (0, 1)),
     oidc_issuer TEXT NOT NULL DEFAULT '',
     oidc_client_id TEXT NOT NULL DEFAULT '',
-    oidc_client_secret_hash TEXT NOT NULL DEFAULT '',
+    oidc_client_secret TEXT NOT NULL DEFAULT '',
     conversation_retention_days INTEGER NOT NULL DEFAULT 7
         CHECK (conversation_retention_days >= 1),
     attachment_max_mb INTEGER NOT NULL DEFAULT 20 CHECK (attachment_max_mb >= 1),
     publisher_token_hash TEXT NOT NULL DEFAULT '',
+    publisher_user_id TEXT NOT NULL DEFAULT '',
     publisher_token_hint TEXT NOT NULL DEFAULT '',
     version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -101,10 +84,40 @@ CREATE TABLE news_republish_requests (
 CREATE INDEX idx_news_republish_queue
     ON news_republish_requests(status, requested_at, id);
 
+CREATE TABLE mcp_oauth_clients (
+    client_id TEXT NOT NULL PRIMARY KEY,
+    client_name TEXT NOT NULL DEFAULT '',
+    redirect_uris_json TEXT NOT NULL CHECK (json_valid(redirect_uris_json)),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE mcp_oauth_codes (
+    code_hash TEXT NOT NULL PRIMARY KEY,
+    client_id TEXT NOT NULL REFERENCES mcp_oauth_clients(client_id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    redirect_uri TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    resource TEXT,
+    scope TEXT,
+    expires_at TEXT NOT NULL,
+    used_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE mcp_oauth_refresh (
+    token_hash TEXT NOT NULL PRIMARY KEY,
+    client_id TEXT NOT NULL REFERENCES mcp_oauth_clients(client_id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    scope TEXT,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
 CREATE TABLE user_hub_policies (
     user_id TEXT NOT NULL,
     platform TEXT NOT NULL,
-    account_id TEXT,
+    account_id TEXT NOT NULL DEFAULT '',
     permission TEXT NOT NULL CHECK (permission IN ('read', 'none')),
     version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),

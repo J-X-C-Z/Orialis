@@ -573,6 +573,28 @@ impl Core {
     pub fn supports_media(&self) -> bool {
         self.media.is_some()
     }
+    /// Read-only snapshot of every model-callable host tool currently enabled.
+    /// Used by the owner-controlled Orialis MCP bridge; credentials and the
+    /// transport identity are never part of a schema.
+    pub fn tool_schemas(&self) -> Vec<Value> {
+        self.tools.schemas().to_vec()
+    }
+    /// Execute one already-registered host tool for a trusted host context.
+    /// This path is only for the authenticated Orialis server bridge, never a
+    /// model-supplied destination, token or account scope.
+    pub async fn execute_host_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+        context: &tool_runtime::TurnContext,
+    ) -> Result<Value> {
+        ensure!(arguments.is_object(), "tool arguments must be object");
+        let user = json!({"role":"user","content":"Orialis MCP host tool call"});
+        let leases = self.tools.prepare_turn(context, &user).await?;
+        let result = self.tools.execute(name, arguments, context).await;
+        drop(leases);
+        result
+    }
     async fn hydrate_messages(
         &self,
         messages: &[Value],

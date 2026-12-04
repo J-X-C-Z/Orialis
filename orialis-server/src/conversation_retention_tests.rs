@@ -12,7 +12,6 @@ async fn expires_only_conversations_without_activity_for_seven_days() {
         .execute(&pool)
         .await
         .unwrap();
-
     for (id, is_default, updated_at) in [
         ("old-empty", 0, "2026-01-01T00:00:00Z"),
         ("old-with-old-message", 0, "2026-01-01T00:00:00Z"),
@@ -32,9 +31,10 @@ async fn expires_only_conversations_without_activity_for_seven_days() {
         .await
         .unwrap();
     }
+    let recent = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
     for (id, conversation_id, created_at) in [
         ("old-message", "old-with-old-message", "2026-01-01T00:00:00Z"),
-        ("recent-message", "old-with-recent-message", "2026-10-24T00:00:00Z"),
+        ("recent-message", "old-with-recent-message", recent.as_str()),
     ] {
         sqlx::query(
             "INSERT INTO messages (id,user_id,conversation_id,role,content,created_at,updated_at)

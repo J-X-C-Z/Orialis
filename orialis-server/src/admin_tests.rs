@@ -87,13 +87,7 @@ impl TestServer {
         serde_json::from_slice(&body).unwrap()
     }
 
-    async fn admin(
-        &self,
-        method: &str,
-        path: &str,
-        body: &str,
-        token: &str,
-    ) -> (u16, Value) {
+    async fn admin(&self, method: &str, path: &str, body: &str, token: &str) -> (u16, Value) {
         let authorization = format!("Session {token}");
         let (status, body) = self
             .request(method, path, body, &[("Authorization", &authorization)])
@@ -156,7 +150,8 @@ async fn admin_surface_enforces_roles_and_crud_audits() {
     assert_eq!(status, 200);
     assert_eq!(users["items"].as_array().unwrap().len(), 1);
 
-    let patch = r#"{"displayName":"Third Updated","role":"admin","status":"active","baseVersion":1}"#;
+    let patch =
+        r#"{"displayName":"Third Updated","role":"admin","status":"active","baseVersion":1}"#;
     let (status, updated) = server
         .admin(
             "PATCH",
@@ -198,7 +193,8 @@ async fn admin_surface_enforces_roles_and_crud_audits() {
         .await;
     assert_eq!(status, 403);
 
-    let announcement = r#"{"id":"notice-1","title":"维护","body":"今晚维护","level":"warning","published":true}"#;
+    let announcement =
+        r#"{"id":"notice-1","title":"维护","body":"今晚维护","level":"warning","published":true}"#;
     let (status, created) = server
         .admin(
             "POST",
