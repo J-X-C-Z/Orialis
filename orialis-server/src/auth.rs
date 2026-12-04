@@ -302,9 +302,9 @@ pub(crate) async fn authenticated_user_or_agent(
         let exists = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND status='active')",
         )
-            .bind(user_id)
-            .fetch_one(&state.pool)
-            .await?;
+        .bind(user_id)
+        .fetch_one(&state.pool)
+        .await?;
         return (exists != 0)
             .then(|| user_id.to_owned())
             .ok_or(AppError::Unauthorized);
@@ -451,12 +451,10 @@ pub(crate) async fn current_session(
             }
         }
     };
-    Ok(Json(
-        serde_json::json!({
-            "userId": principal.user_id,
-            "username": principal.username,
-            "displayName": principal.display_name,
-            "role": principal.role,
-        }),
-    ))
+    Ok(Json(serde_json::json!({
+        "userId": principal.user_id,
+        "username": principal.username,
+        "displayName": principal.display_name,
+        "role": principal.role,
+    })))
 }

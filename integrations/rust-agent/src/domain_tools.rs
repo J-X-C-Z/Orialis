@@ -5,12 +5,12 @@
 //! (calendar alias name, create IDs, nullable patches and the server's 100-item page limit).
 //! No tool accepts a URL, authorization header, account override, or arbitrary HTTP route.
 //! Mutations are sent once, without HTTP retries; ambiguous outcomes are explicitly marked.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, NaiveDate, Weekday};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use regex::Regex;
-use reqwest::{Client, Method, Url, header::HeaderValue};
-use serde_json::{Value, json};
+use reqwest::{header::HeaderValue, Client, Method, Url};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,

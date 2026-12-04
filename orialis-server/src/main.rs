@@ -1,23 +1,23 @@
 mod admin;
+#[cfg(test)]
+mod admin_tests;
 mod agent_gateway;
 mod attachments;
 mod auth;
-#[cfg(test)]
-mod admin_tests;
-#[cfg(test)]
-mod mcp_tests;
 mod calendar;
 mod config;
 mod health;
 mod mcp;
-mod mobile_realtime;
+#[cfg(test)]
+mod mcp_tests;
 mod memory_analysis;
 mod memory_records;
-mod screen_memories;
+mod mobile_realtime;
 mod news;
 mod node_control;
 mod oidc;
 mod projects;
+mod screen_memories;
 mod sync;
 mod tasks;
 
@@ -469,7 +469,8 @@ async fn main() {
         )
         .route(
             "/api/v1/memory/analyses/{id}",
-            get(memory_analysis::get_analysis).post(memory_analysis::start_analysis)
+            get(memory_analysis::get_analysis)
+                .post(memory_analysis::start_analysis)
                 .layer(DefaultBodyLimit::max(2_000_000)),
         )
         .route(
