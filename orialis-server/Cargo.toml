@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.88"
 description = "Orialis foundation API server"
 license = "UNLICENSED"
+default-run = "orialis-server"
 
 [dependencies]
 anyhow = "1"
