@@ -40,6 +40,15 @@ pub(super) async fn upload_attachments(
 ) -> Result<Json<AttachmentUploadResponse>, AppError> {
     let user_id = authenticated_user_or_agent(&headers, &state).await?;
     ensure_conversation(&state.pool, &user_id, &conversation_id).await?;
+    let max_attachment_bytes = sqlx::query_scalar::<_, i64>(
+        "SELECT attachment_max_mb FROM admin_settings WHERE singleton=1",
+    )
+    .fetch_optional(&state.pool)
+    .await?
+    .unwrap_or((MAX_ATTACHMENT_BYTES / (1024 * 1024)) as i64)
+    .clamp(1, 2048) as usize
+        * 1024
+        * 1024;
     if conversation_id.trim().is_empty() {
         return Err(AppError::BadRequest("conversationId is required".into()));
     }
@@ -110,8 +119,11 @@ pub(super) async fn upload_attachments(
         while let Some(chunk) = field.chunk().await.map_err(|_| AppError::BadRequest("could not read attachment".into()))? {
             size = size.saturating_add(chunk.len());
             let total = items.iter().map(|item: &Attachment| item.size as usize).sum::<usize>() + size;
-            if size > MAX_ATTACHMENT_BYTES {
-                return Err(AppError::BadRequest("attachment exceeds 20 MB".into()));
+            if size > max_attachment_bytes {
+                return Err(AppError::BadRequest(format!(
+                    "attachment exceeds {} MB",
+                    max_attachment_bytes / (1024 * 1024)
+                )));
             }
             if total > MAX_TOTAL_ATTACHMENT_BYTES {
                 return Err(AppError::BadRequest("attachments exceed 48 MB total".into()));

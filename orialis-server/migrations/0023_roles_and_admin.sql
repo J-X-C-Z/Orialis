@@ -82,6 +82,25 @@ CREATE TABLE admin_audit (
 CREATE INDEX idx_admin_audit_actor ON admin_audit(actor_id, at);
 CREATE INDEX idx_admin_audit_action ON admin_audit(action, at);
 
+ALTER TABLE user_sessions ADD COLUMN user_agent TEXT;
+ALTER TABLE user_sessions ADD COLUMN ip TEXT;
+
+CREATE TABLE news_republish_requests (
+    id TEXT NOT NULL PRIMARY KEY,
+    source TEXT NOT NULL CHECK (source IN ('aihot', 'github', 'projects')),
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued', 'claimed', 'completed', 'failed')),
+    requested_by TEXT,
+    requested_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    claimed_at TEXT,
+    completed_at TEXT,
+    error TEXT,
+    FOREIGN KEY (requested_by) REFERENCES users (id) ON DELETE SET NULL
+);
+
+CREATE INDEX idx_news_republish_queue
+    ON news_republish_requests(status, requested_at, id);
+
 CREATE TABLE user_hub_policies (
     user_id TEXT NOT NULL,
     platform TEXT NOT NULL,

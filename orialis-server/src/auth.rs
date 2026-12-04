@@ -418,7 +418,17 @@ pub(crate) async fn current_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
-    let principal = authenticated_principal(&headers, &state.pool).await?;
+    let principal = match authenticated_principal(&headers, &state.pool).await {
+        Ok(principal) => principal,
+        Err(error) => {
+            if matches!(&error, AppError::Unauthorized) {
+                let user_id = authenticated_user_or_agent(&headers, &state).await?;
+                load_principal(&state.pool, &user_id).await?
+            } else {
+                return Err(error);
+            }
+        }
+    };
     Ok(Json(
         serde_json::json!({
             "userId": principal.user_id,

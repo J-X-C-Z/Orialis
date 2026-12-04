@@ -259,6 +259,18 @@ impl AgentRegistry {
         agents
     }
 
+    pub(crate) async fn online_agents_all(&self) -> Vec<OnlineAgent> {
+        let state = self.state.lock().await;
+        state
+            .connections
+            .values()
+            .map(|connection| OnlineAgent {
+                device_id: connection.device_id.clone(),
+                platform: connection.platform.clone(),
+            })
+            .collect()
+    }
+
     pub(crate) async fn send_request(
         &self,
         message: GatewayMessage,

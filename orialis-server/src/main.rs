@@ -1,6 +1,9 @@
+mod admin;
 mod agent_gateway;
 mod attachments;
 mod auth;
+#[cfg(test)]
+mod admin_tests;
 mod calendar;
 mod config;
 mod health;
@@ -399,6 +402,7 @@ async fn main() {
         .route("/api/v1/meta", get(health::meta))
         .route("/api/v1/capabilities", get(health::capabilities))
         .merge(auth_router())
+        .merge(admin::router())
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/tasks/{id}", patch(update_task).delete(delete_task))
         .route("/api/v1/projects", get(list_projects).post(create_project))
@@ -576,6 +580,14 @@ async fn expire_inactive_conversations(
     user_id: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     let timestamp = now();
+    let retention_days = sqlx::query_scalar::<_, i64>(
+        "SELECT conversation_retention_days FROM admin_settings WHERE singleton=1",
+    )
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or(7)
+    .clamp(1, 3650);
+    let retention_modifier = format!("-{retention_days} days");
     sqlx::query(
         "UPDATE conversations
          SET deleted_at=?, updated_at=?, version=version+1
@@ -585,12 +597,13 @@ async fn expire_inactive_conversations(
               WHERE m.user_id=conversations.user_id
                 AND m.conversation_id=conversations.id),
              conversations.updated_at
-           )) < julianday('now', '-7 days')",
+           )) < julianday('now', ?)",
     )
     .bind(timestamp.clone())
     .bind(timestamp)
     .bind(user_id)
     .bind(user_id)
+    .bind(retention_modifier)
     .execute(pool)
     .await?;
     Ok(())
