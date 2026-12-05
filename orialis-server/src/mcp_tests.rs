@@ -11,6 +11,7 @@ use tokio::{
 };
 
 struct TestServer {
+    pool: SqlitePool,
     address: std::net::SocketAddr,
     task: tokio::task::JoinHandle<()>,
 }
@@ -27,7 +28,7 @@ impl TestServer {
         let address = listener.local_addr().unwrap();
         let state = Arc::new(AppState {
             metadata: metadata(VERSION, "test", format!("http://{address}")),
-            pool,
+            pool: pool.clone(),
             agent: AgentRegistry::default(),
             mobile: mobile_realtime::MobileRegistry::default(),
             agent_device_token: None,
@@ -43,7 +44,11 @@ impl TestServer {
             .route("/api/v1/tasks/{id}", patch(update_task).delete(delete_task))
             .with_state(state);
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Self { address, task }
+        Self {
+            pool,
+            address,
+            task,
+        }
     }
 
     async fn request(
@@ -330,4 +335,157 @@ async fn mcp_http_lists_agent_tools_calls_domain_and_hub_and_enforces_auth() {
     assert!(client["client_id"]
         .as_str()
         .is_some_and(|id| !id.is_empty()));
+}
+
+/// Sends one raw HTTP request and returns (status, response head, body).
+async fn raw_request(
+    server: &TestServer,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(server.address).await.unwrap();
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let text = String::from_utf8_lossy(&response).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, head.to_owned(), body.to_owned())
+}
+
+#[tokio::test]
+async fn authorize_page_uses_unified_sign_in_and_confirms_once() {
+    let server = TestServer::new().await;
+    let redirect = "http://localhost:9999/callback";
+    let (_, body) = server
+        .request(
+            "POST",
+            "/api/v1/mcp/oauth/register",
+            &format!(r#"{{"client_name":"t","redirect_uris":["{redirect}"]}}"#),
+            &[],
+        )
+        .await;
+    let client: Value = serde_json::from_slice(&body).unwrap();
+    let client_id = client["client_id"].as_str().unwrap();
+    let challenge = "a".repeat(43);
+    let query = format!(
+        "response_type=code&client_id={client_id}&redirect_uri=http%3A%2F%2Flocalhost%3A9999%2Fcallback&code_challenge={challenge}&code_challenge_method=S256&state=xyz"
+    );
+    let path = format!("/api/v1/mcp/oauth/authorize?{query}");
+
+    // Signed out: the unified sign-in is offered first, the token form is the fallback.
+    let (status, _, page) = raw_request(&server, "GET", &path, &[], "").await;
+    assert_eq!(status, 200);
+    assert!(page.contains("使用统一账号登录"));
+    assert!(page.contains("MCP token"));
+
+    sqlx::query("INSERT INTO users(id,username,password_hash) VALUES ('u1','alice','x')")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let issue_code = || async {
+        let code = "exchange-code-1".to_owned();
+        sqlx::query("INSERT INTO oidc_exchanges(code_hash,user_id,expires_at) VALUES (?,?,?)")
+            .bind(auth::hash_token(&code))
+            .bind("u1")
+            .bind((chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339())
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        format!("orialis_mcp_exchange={code}")
+    };
+    let cookie = issue_code().await;
+
+    // Back from sign-in: the page names the account and asks for confirmation; nothing issued yet.
+    let (_, _, page) = raw_request(&server, "GET", &path, &[("Cookie", &cookie)], "").await;
+    assert!(page.contains("alice"));
+    assert!(!page.contains("使用统一账号登录"));
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM oidc_exchanges")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 1);
+
+    let form = format!("{query}&token=");
+    let origin = format!("http://{}", server.address);
+    let form_headers = |cookie: &'static str, origin: &'static str| {
+        [
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Cookie", cookie),
+            ("Origin", origin),
+        ]
+    };
+    let cookie: &'static str = Box::leak(cookie.into_boxed_str());
+    let origin: &'static str = Box::leak(origin.into_boxed_str());
+
+    // A cross-origin confirm is refused and does not burn the code.
+    let (status, _, _) = raw_request(
+        &server,
+        "POST",
+        "/api/v1/mcp/oauth/authorize",
+        &form_headers(cookie, "https://evil.example"),
+        &form,
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    let (status, head, _) = raw_request(
+        &server,
+        "POST",
+        "/api/v1/mcp/oauth/authorize",
+        &form_headers(cookie, origin),
+        &form,
+    )
+    .await;
+    assert!(status == 303 || status == 307, "{head}");
+    assert!(
+        head.contains("http://localhost:9999/callback?code="),
+        "{head}"
+    );
+    assert!(head.contains("state=xyz"));
+    let granted: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM mcp_oauth_codes WHERE user_id='u1'")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(granted, 1);
+
+    // The exchange code is single use.
+    let (status, _, page) = raw_request(
+        &server,
+        "POST",
+        "/api/v1/mcp/oauth/authorize",
+        &form_headers(cookie, origin),
+        &form,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(page.contains("登录已过期"));
+}
+
+#[test]
+fn return_target_only_allows_the_authorize_endpoint() {
+    use crate::mcp::oauth::return_target;
+    let ok = "%2Fapi%2Fv1%2Fmcp%2Foauth%2Fauthorize%3Fa%3D1%26b%3Dx";
+    assert_eq!(
+        return_target(ok).as_deref(),
+        Some("/api/v1/mcp/oauth/authorize?a=1&b=x")
+    );
+    for bad in [
+        "%2F%2Fevil.example%2F",
+        "https%3A%2F%2Fevil.example",
+        "%2Fapi%2Fv1%2Fmcp%2Foauth%2Fauthorize%3Fa%3D1%0D%0ASet-Cookie%3Ax",
+        "%2Fapi%2Fv1%2Fmcp%2Foauth%2Fauthorize%3Fa%3D1%23x",
+        "%2Fother",
+    ] {
+        assert_eq!(return_target(bad), None, "{bad}");
+    }
 }

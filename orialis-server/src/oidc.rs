@@ -231,9 +231,32 @@ pub(crate) async fn callback(
 ) -> Response {
     match callback_inner(&state, &headers, query).await {
         Ok(code) => {
-            let mut response = Redirect::to("/#oidc-complete").into_response();
-            if let Ok(value) = set_cookie("orialis_oidc_exchange", &code, 600) {
-                response.headers_mut().insert(header::SET_COOKIE, value);
+            // An MCP consent page started this sign-in: hand the one-time code to that
+            // endpoint only (own cookie path) and return there, not to the web client.
+            let mcp_return = cookie(&headers, crate::mcp::oauth::MCP_RETURN_COOKIE)
+                .and_then(|raw| crate::mcp::oauth::return_target(&raw));
+            let mut response = match &mcp_return {
+                Some(target) => Redirect::to(target).into_response(),
+                None => Redirect::to("/#oidc-complete").into_response(),
+            };
+            let exchange_cookie = match mcp_return {
+                Some(_) => HeaderValue::from_str(&format!(
+                    "{}={code}; Path=/api/v1/mcp/oauth; Max-Age=600; Secure; HttpOnly; SameSite=Lax",
+                    crate::mcp::oauth::MCP_EXCHANGE_COOKIE
+                ))
+                .map_err(|_| unavailable()),
+                None => set_cookie("orialis_oidc_exchange", &code, 600),
+            };
+            if let Ok(value) = exchange_cookie {
+                response.headers_mut().append(header::SET_COOKIE, value);
+            }
+            if mcp_return_present(&headers) {
+                if let Ok(value) = HeaderValue::from_str(&format!(
+                    "{}=; Path=/; Max-Age=0; Secure; SameSite=Lax",
+                    crate::mcp::oauth::MCP_RETURN_COOKIE
+                )) {
+                    response.headers_mut().append(header::SET_COOKIE, value);
+                }
             }
             response
                 .headers_mut()
@@ -243,6 +266,10 @@ pub(crate) async fn callback(
         Err(_) => Redirect::to("/#oidc-error").into_response(),
     }
 }
+fn mcp_return_present(headers: &HeaderMap) -> bool {
+    cookie(headers, crate::mcp::oauth::MCP_RETURN_COOKIE).is_some()
+}
+
 async fn callback_inner(
     state: &AppState,
     headers: &HeaderMap,

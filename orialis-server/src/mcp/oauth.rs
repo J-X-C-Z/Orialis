@@ -175,11 +175,16 @@ async fn authorize_get(
     {
         return issue_authorization(&state, &query, &headers).await;
     }
-    Html(authorize_page(&query, "")).into_response()
+    // Back from the unified sign-in: ask for one explicit confirmation before issuing a code.
+    if let Some(name) = pending_login_name(&state, &headers).await {
+        return no_store(Html(authorize_page(&query, "", Some(&name))).into_response());
+    }
+    no_store(Html(authorize_page(&query, "", None)).into_response())
 }
 
 async fn authorize_post(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<AuthorizeForm>,
 ) -> Response {
     let query = AuthorizeQuery {
@@ -197,7 +202,7 @@ async fn authorize_post(
     }
     let token = form.token.trim();
     if token.is_empty() {
-        return Html(authorize_page(&query, "请输入 Orialis MCP token。")).into_response();
+        return confirm_login(&state, &headers, &query).await;
     }
     let mut headers = HeaderMap::new();
     let mut authorized = false;
@@ -216,9 +221,101 @@ async fn authorize_post(
         }
     }
     if !authorized {
-        return Html(authorize_page(&query, "token 无效或无权访问此账户。")).into_response();
+        return Html(authorize_page(&query, "token 无效或无权访问此账户。", None)).into_response();
     }
     issue_authorization(&state, &query, &headers).await
+}
+
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|item| {
+            let (key, value) = item.trim().split_once('=')?;
+            (key == name).then(|| value.to_owned())
+        })
+}
+
+/// Name of the account that just finished the unified sign-in, if its one-time
+/// exchange code is still valid. The code is only peeked at here; it is consumed on confirm.
+async fn pending_login_name(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    let code = cookie(headers, MCP_EXCHANGE_COOKIE)?;
+    sqlx::query_scalar::<_, String>(
+        "SELECT COALESCE(NULLIF(u.display_name,''),u.username)
+         FROM oidc_exchanges e JOIN users u ON u.id=e.user_id
+         WHERE e.code_hash=? AND e.expires_at>?",
+    )
+    .bind(auth::hash_token(&code))
+    .bind(crate::now())
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn confirm_login(state: &AppState, headers: &HeaderMap, query: &AuthorizeQuery) -> Response {
+    // The cookie is SameSite=Lax, but a consent POST must also come from this origin.
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    let Some(code) = cookie(headers, MCP_EXCHANGE_COOKIE) else {
+        return Html(authorize_page(query, "请先使用统一账号登录。", None)).into_response();
+    };
+    if origin != Some(issuer(state).as_str()) {
+        return oauth_error(
+            StatusCode::FORBIDDEN,
+            "access_denied",
+            "cross-origin request",
+        );
+    }
+    let user = sqlx::query_scalar::<_, String>(
+        "DELETE FROM oidc_exchanges WHERE code_hash=? AND expires_at>? RETURNING user_id",
+    )
+    .bind(auth::hash_token(&code))
+    .bind(crate::now())
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten();
+    let Some(user_id) = user else {
+        return Html(authorize_page(query, "登录已过期，请重新登录。", None)).into_response();
+    };
+    if auth::await_identity_login(&state.pool, &user_id)
+        .await
+        .is_err()
+    {
+        return Html(authorize_page(query, "此账户暂不可用，请稍后重试。", None)).into_response();
+    }
+    let mut response = issue_authorization_for(state, query, &user_id).await;
+    if let Ok(value) = HeaderValue::from_str(&format!(
+        "{MCP_EXCHANGE_COOKIE}=; Path=/api/v1/mcp/oauth; Max-Age=0; Secure; HttpOnly; SameSite=Lax"
+    )) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    response
+}
+
+/// Cookie names shared with the unified sign-in callback.
+pub(crate) const MCP_EXCHANGE_COOKIE: &str = "orialis_mcp_exchange";
+pub(crate) const MCP_RETURN_COOKIE: &str = "orialis_mcp_return";
+
+/// Where the callback may send the browser back to: only this authorize endpoint.
+pub(crate) fn return_target(raw: &str) -> Option<String> {
+    let decoded = url::form_urlencoded::parse(format!("v={raw}").as_bytes())
+        .next()?
+        .1
+        .into_owned();
+    let valid = decoded.starts_with("/api/v1/mcp/oauth/authorize?")
+        && !decoded.contains(['\r', '\n', '\\', '#'])
+        && !decoded.starts_with("//");
+    valid.then_some(decoded)
 }
 
 fn validate_authorize(query: &AuthorizeQuery) -> Result<(), String> {
@@ -253,6 +350,14 @@ async fn issue_authorization(
             "account session required",
         );
     };
+    issue_authorization_for(state, query, &principal.user_id).await
+}
+
+async fn issue_authorization_for(
+    state: &AppState,
+    query: &AuthorizeQuery,
+    user_id: &str,
+) -> Response {
     let client_id = query.client_id.as_deref().unwrap_or("");
     let redirect_uri = query.redirect_uri.as_deref().unwrap_or("");
     let Ok(Some(uris_json)) = sqlx::query_scalar::<_, String>(
@@ -287,7 +392,7 @@ async fn issue_authorization(
     )
     .bind(auth::hash_token(&code))
     .bind(client_id)
-    .bind(&principal.user_id)
+    .bind(user_id)
     .bind(redirect_uri)
     .bind(query.code_challenge.as_deref().unwrap_or(""))
     .bind(query.resource.as_deref())
@@ -343,7 +448,7 @@ struct AuthorizeForm {
     token: String,
 }
 
-fn authorize_page(query: &AuthorizeQuery, error: &str) -> String {
+fn authorize_page(query: &AuthorizeQuery, error: &str, signed_in: Option<&str>) -> String {
     let hidden = [
         (
             "response_type",
@@ -373,13 +478,26 @@ fn authorize_page(query: &AuthorizeQuery, error: &str) -> String {
     })
     .collect::<Vec<_>>()
     .join("");
+    let client = escape(query.client_id.as_deref().unwrap_or(""));
+    let body = match signed_in {
+        Some(name) => format!(
+            "<p>已通过统一账号登录为 <b>{}</b>。客户端 <code>{client}</code> 请求访问你的 Orialis 账户，确认授权？</p><p class=\"error\">{}</p><form method=\"post\">{hidden}<input type=\"hidden\" name=\"token\" value=\"\"><button type=\"submit\">授权</button></form>",
+            escape(name),
+            escape(error)
+        ),
+        None => format!(
+            "<p>客户端 <code>{client}</code> 请求访问你的 Orialis 账户。请先用统一账号登录。</p><p class=\"error\" id=\"msg\">{}</p><button type=\"button\" id=\"sso\">使用统一账号登录</button><details><summary>改用 MCP token</summary><form method=\"post\">{hidden}<label>MCP token<input name=\"token\" type=\"password\" autocomplete=\"off\" required></label><button type=\"submit\">授权</button></form></details><script>{SSO_SCRIPT}</script>",
+            escape(error)
+        ),
+    };
     format!(
-        "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>授权 Orialis MCP</title><style>body{{font-family:system-ui;background:#f7f7f5;margin:0;padding:2rem}}main{{max-width:32rem;margin:auto;background:white;border-radius:1rem;padding:2rem;box-shadow:0 8px 30px #0001}}input{{box-sizing:border-box;width:100%;padding:.8rem;margin:.5rem 0 1rem;border:1px solid #ccc;border-radius:.6rem}}button{{padding:.8rem 1.2rem;border:0;border-radius:.6rem;background:#111;color:#fff;font:inherit}}.error{{color:#a00}}</style><main><h1>授权 Orialis MCP</h1><p>客户端 <code>{}</code> 请求访问你的 Orialis 账户。请粘贴一个 MCP token；没有 token 时先在 Orialis 网页端创建。</p><p class=\"error\">{}</p><form method=\"post\">{}<label>MCP token<input name=\"token\" type=\"password\" autocomplete=\"off\" required></label><button type=\"submit\">授权</button></form></main></html>",
-        escape(query.client_id.as_deref().unwrap_or("")),
-        escape(error),
-        hidden
+        "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>授权 Orialis MCP</title><style>body{{font-family:system-ui;background:#f7f7f5;margin:0;padding:2rem}}main{{max-width:32rem;margin:auto;background:white;border-radius:1rem;padding:2rem;box-shadow:0 8px 30px #0001}}input{{box-sizing:border-box;width:100%;padding:.8rem;margin:.5rem 0 1rem;border:1px solid #ccc;border-radius:.6rem}}button{{padding:.8rem 1.2rem;border:0;border-radius:.6rem;background:#111;color:#fff;font:inherit}}details{{margin-top:1.5rem}}.error{{color:#a00}}</style><main><h1>授权 Orialis MCP</h1>{body}</main></html>"
     )
 }
+
+/// Starts the unified sign-in from the consent page. The return cookie lets the OIDC callback
+/// bring the browser back here instead of to the web client.
+const SSO_SCRIPT: &str = "document.getElementById('sso').onclick=async function(){var b=this;b.disabled=true;document.cookie='orialis_mcp_return='+encodeURIComponent(location.pathname+location.search)+'; Path=/; Max-Age=600; Secure; SameSite=Lax';try{var r=await fetch('/api/v1/auth/oidc/start',{method:'POST',headers:{'content-type':'application/json'},body:'{\"bind\":false}'});if(!r.ok)throw 0;location.href=(await r.json()).url}catch(e){b.disabled=false;document.getElementById('msg').textContent='统一登录暂不可用，请稍后重试。'}};";
 
 fn escape(value: &str) -> String {
     value

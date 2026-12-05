@@ -5,7 +5,7 @@
 //! tool is a coverage-test failure, not a documentation drift.
 
 mod hub;
-mod oauth;
+pub(crate) mod oauth;
 
 use crate::{auth, new_id, now, AppError, AppState};
 use axum::{
