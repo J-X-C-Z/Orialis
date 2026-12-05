@@ -491,3 +491,69 @@ fn return_target_only_allows_the_authorize_endpoint() {
         assert_eq!(return_target(bad), None, "{bad}");
     }
 }
+
+async fn mint_mcp_token(server: &TestServer, session: &str) -> String {
+    let authorization = format!("Session {session}");
+    let (status, body) = server
+        .request(
+            "POST",
+            "/api/v1/mcp/tokens",
+            r#"{"label":"screen"}"#,
+            &[("Authorization", &authorization)],
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let token: Value = serde_json::from_slice(&body).unwrap();
+    token["token"].as_str().unwrap().to_owned()
+}
+
+async fn seed_screen_memory(server: &TestServer, user: &str, id: &str, at: &str, text: &str) {
+    let record = json!({
+        "id": id, "createdAt": at, "sourcePackage": "pkg", "sourceLabel": "Browser",
+        "visibleText": text, "urls": [], "title": format!("capture {id}"), "notes": ""
+    });
+    sqlx::query("INSERT INTO screen_memories(user_id,id,record_json,created_at,version,updated_at) VALUES(?,?,?,?,1,?)")
+        .bind(user).bind(id).bind(record.to_string()).bind(at).bind(at)
+        .execute(&server.pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn screen_memory_tools_search_read_and_stay_account_scoped() {
+    let _guard = crate::auth_tests::AUTH_TEST_LOCK.lock().await;
+    let server = TestServer::new().await;
+    let alice = server.register("screen_alice").await;
+    let bob = server.register("screen_bob").await;
+    let alice_id = alice["userId"].as_str().unwrap();
+    let bob_id = bob["userId"].as_str().unwrap();
+    seed_screen_memory(&server, alice_id, "m1", "2026-12-01T08:00:00Z", "Invoice 4821 due Friday").await;
+    seed_screen_memory(&server, alice_id, "m2", "2026-12-03T09:30:00.250Z", "Train ticket to Hangzhou invoice").await;
+    seed_screen_memory(&server, bob_id, "m3", "2026-12-03T09:30:00Z", "Bob private invoice").await;
+    let token = mint_mcp_token(&server, alice["accessToken"].as_str().unwrap()).await;
+
+    let tools = server.rpc(&token, "tools/list", json!({})).await;
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"search_screen_memories") && names.contains(&"get_screen_memory"));
+
+    let call = |name: &'static str, arguments: Value| {
+        let (server, token) = (&server, &token);
+        async move {
+            server.rpc(token, "tools/call", json!({"name": name, "arguments": arguments})).await["result"].clone()
+        }
+    };
+    let found = call("search_screen_memories", json!({"query": "INVOICE"})).await;
+    let ids: Vec<&str> = found["structuredContent"]["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["m2", "m1"], "newest first and never another account's capture");
+
+    let both_words = call("search_screen_memories", json!({"query": "invoice hangzhou"})).await;
+    assert_eq!(both_words["structuredContent"]["items"].as_array().unwrap().len(), 1);
+
+    let ranged = call("search_screen_memories", json!({"since": "2026-12-02T00:00:00Z"})).await;
+    assert_eq!(ranged["structuredContent"]["items"].as_array().unwrap().len(), 1);
+    let bad_time = call("search_screen_memories", json!({"since": "yesterday"})).await;
+    assert_eq!(bad_time["isError"], true);
+
+    let read = call("get_screen_memory", json!({"id": "m1"})).await;
+    assert_eq!(read["structuredContent"]["visibleText"], "Invoice 4821 due Friday");
+    let foreign = call("get_screen_memory", json!({"id": "m3"})).await;
+    assert_eq!(foreign["isError"], true);
+}

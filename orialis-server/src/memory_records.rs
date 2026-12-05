@@ -403,5 +403,25 @@ pub(crate) async fn get_image(
     )
         .into_response())
 }
+/// Original screenshot bytes with their MIME type, for read-only MCP access.
+pub(crate) async fn read_image(
+    state: &AppState,
+    user: &str,
+    hash: &str,
+) -> Option<(String, Vec<u8>)> {
+    if !hash_valid(hash) {
+        return None;
+    }
+    let mime = sqlx::query_scalar::<_, String>(
+        "SELECT mime_type FROM memory_images WHERE user_id=? AND sha256=?",
+    )
+    .bind(user)
+    .bind(hash)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()??;
+    let bytes = tokio::fs::read(image_path(state, user, hash)).await.ok()?;
+    Some((mime, bytes))
+}
 #[cfg(test)]
 mod tests;

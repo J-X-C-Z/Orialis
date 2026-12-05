@@ -348,6 +348,9 @@ async fn tools_call(
     if let Some(original) = domain_original(name) {
         return Ok(call_domain(state, principal, original, arguments).await);
     }
+    if crate::screen_memories::mcp_read::handles(name) {
+        return Ok(crate::screen_memories::mcp_read::call(state, &principal.user_id, name, &arguments).await);
+    }
     if let Some(hub_name) = hub_original(name) {
         return Ok(call_hub(state, principal, hub_name, arguments).await);
     }
@@ -762,6 +765,7 @@ fn admin_tool_definitions() -> Vec<Value> {
 
 fn tool_definitions() -> Vec<Value> {
     let mut tools = domain_tool_definitions();
+    tools.extend(crate::screen_memories::mcp_read::definitions());
     tools.extend(hub_tool_definitions());
     tools.extend(admin_tool_definitions());
     tools

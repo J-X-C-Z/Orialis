@@ -488,5 +488,6 @@ pub(crate) async fn history(
     Ok(Json(json!({"items":items})))
 }
 
+pub(crate) mod mcp_read;
 #[cfg(test)]
 mod tests;
