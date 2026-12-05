@@ -13,11 +13,13 @@ async fn expires_only_conversations_without_activity_for_seven_days() {
         .await
         .unwrap();
 
+    let old = (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339();
+    let recent = chrono::Utc::now().to_rfc3339();
     for (id, is_default, updated_at) in [
-        ("old-empty", 0, "2026-01-01T00:00:00Z"),
-        ("old-with-old-message", 0, "2026-01-01T00:00:00Z"),
-        ("old-with-recent-message", 0, "2026-01-01T00:00:00Z"),
-        ("default", 1, "2026-01-01T00:00:00Z"),
+        ("old-empty", 0, old.as_str()),
+        ("old-with-old-message", 0, old.as_str()),
+        ("old-with-recent-message", 0, old.as_str()),
+        ("default", 1, old.as_str()),
     ] {
         sqlx::query(
             "INSERT INTO conversations (id,user_id,title,is_default,created_at,updated_at)
@@ -33,8 +35,8 @@ async fn expires_only_conversations_without_activity_for_seven_days() {
         .unwrap();
     }
     for (id, conversation_id, created_at) in [
-        ("old-message", "old-with-old-message", "2026-01-01T00:00:00Z"),
-        ("recent-message", "old-with-recent-message", "2026-10-24T00:00:00Z"),
+        ("old-message", "old-with-old-message", old.as_str()),
+        ("recent-message", "old-with-recent-message", recent.as_str()),
     ] {
         sqlx::query(
             "INSERT INTO messages (id,user_id,conversation_id,role,content,created_at,updated_at)
@@ -49,7 +51,9 @@ async fn expires_only_conversations_without_activity_for_seven_days() {
         .unwrap();
     }
 
-    expire_inactive_conversations(&pool, Some("u1")).await.unwrap();
+    expire_inactive_conversations(&pool, Some("u1"))
+        .await
+        .unwrap();
     let rows = sqlx::query_as::<_, (String, Option<String>)>(
         "SELECT id,deleted_at FROM conversations WHERE user_id='u1' ORDER BY id",
     )

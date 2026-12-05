@@ -29,6 +29,8 @@ pub(crate) struct Credentials {
 pub(crate) struct SessionResponse {
     #[serde(rename = "userId")]
     user_id: String,
+    #[serde(rename = "workspaceId")]
+    workspace_id: String,
     #[serde(rename = "accessToken")]
     access_token: String,
     #[serde(rename = "expiresAt")]
@@ -101,6 +103,15 @@ pub(crate) async fn authenticated_user(
     headers: &HeaderMap,
     pool: &SqlitePool,
 ) -> Result<String, AppError> {
+    if headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("Node "))
+    {
+        return crate::node_control::agent_node_identity(headers, pool)
+            .await
+            .map(|(owner, _)| owner);
+    }
     let token = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
@@ -116,17 +127,21 @@ pub(crate) async fn authenticated_user(
                 })
         });
     if let Some(token) = token {
-        return sqlx::query_scalar::<_, String>(
-            "SELECT user_id FROM user_sessions
-             WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
+        let (user_id, issued_at) = sqlx::query_as::<_, (String, String)>(
+            "SELECT s.user_id,s.created_at FROM user_sessions s JOIN users u ON u.id=s.user_id
+             WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ? AND u.status='active'",
         )
         .bind(hash_token(token))
         .bind(now())
         .fetch_optional(pool)
         .await?
-        .ok_or(AppError::Unauthorized);
+        .ok_or(AppError::Unauthorized)?;
+        if !identity_credential_allowed(pool, &user_id, &issued_at).await {
+            return Err(AppError::Unauthorized);
+        }
+        return Ok(user_id);
     }
-    if !config::development_device_auth_enabled() {
+    if identity_status_path().is_some() || !config::development_device_auth_enabled() {
         return Err(AppError::Unauthorized);
     }
     let device_id = headers
@@ -137,10 +152,11 @@ pub(crate) async fn authenticated_user(
         .ok_or(AppError::Unauthorized)?;
     let digest = format!("{:x}", Sha256::digest(device_id.as_bytes()));
     let username = format!("device_{}", &digest[..24]);
-    if let Some(user_id) = sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE username=?")
-        .bind(&username)
-        .fetch_optional(pool)
-        .await?
+    if let Some(user_id) =
+        sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE username=? AND status='active'")
+            .bind(&username)
+            .fetch_optional(pool)
+            .await?
     {
         return Ok(user_id);
     }
@@ -156,7 +172,7 @@ pub(crate) async fn authenticated_user(
     .bind(now())
     .execute(pool)
     .await?;
-    sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE username=?")
+    sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE username=? AND status='active'")
         .bind(username)
         .fetch_one(pool)
         .await
@@ -186,10 +202,17 @@ pub(crate) async fn authenticated_user_or_agent(
         return Err(AppError::Unauthorized);
     }
     if let Some(user_id) = state.agent_user_id.as_deref() {
-        let exists = sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM users WHERE id=?)")
-            .bind(user_id)
-            .fetch_one(&state.pool)
-            .await?;
+        if !user_is_active(&state.pool, user_id).await
+            || !identity_credential_allowed(&state.pool, user_id, "1970-01-01T00:00:00Z").await
+        {
+            return Err(AppError::Unauthorized);
+        }
+        let exists = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND status='active')",
+        )
+        .bind(user_id)
+        .fetch_one(&state.pool)
+        .await?;
         return (exists != 0)
             .then(|| user_id.to_owned())
             .ok_or(AppError::Unauthorized);
@@ -198,7 +221,10 @@ pub(crate) async fn authenticated_user_or_agent(
         sqlx::query_scalar::<_, String>("SELECT id FROM users ORDER BY created_at,id LIMIT 2")
             .fetch_all(&state.pool)
             .await?;
-    if users.len() == 1 {
+    if users.len() == 1
+        && user_is_active(&state.pool, &users[0]).await
+        && identity_credential_allowed(&state.pool, &users[0], "1970-01-01T00:00:00Z").await
+    {
         Ok(users[0].clone())
     } else {
         Err(AppError::Unauthorized)
@@ -209,6 +235,9 @@ pub(crate) async fn register(
     State(state): State<Arc<AppState>>,
     Json(input): Json<Credentials>,
 ) -> Result<(StatusCode, Json<SessionResponse>), AppError> {
+    if identity_status_path().is_some() {
+        return Err(AppError::Unauthorized);
+    }
     validate_credentials(&input.username, &input.password)?;
     let id = new_id();
     let timestamp = now();
@@ -239,6 +268,9 @@ pub(crate) async fn login(
     State(state): State<Arc<AppState>>,
     Json(input): Json<Credentials>,
 ) -> Result<Json<SessionResponse>, AppError> {
+    if identity_status_path().is_some() {
+        return Err(AppError::Unauthorized);
+    }
     let row = sqlx::query_as::<_, (String, String)>(
         "SELECT id,password_hash FROM users WHERE username = ?",
     )
@@ -256,6 +288,11 @@ pub(crate) async fn create_session(
     pool: &SqlitePool,
     user_id: &str,
 ) -> Result<SessionResponse, AppError> {
+    if !identity_enabled(pool, user_id).await {
+        return Err(AppError::Unauthorized);
+    }
+    let workspace_id: String = sqlx::query_scalar("SELECT w.id FROM workspaces w JOIN users u ON u.id=w.owner_user_id WHERE u.id=? AND u.status='active'")
+        .bind(user_id).fetch_optional(pool).await?.ok_or(AppError::Unauthorized)?;
     let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::new_v4().simple());
     let expires_at = (Utc::now() + Duration::days(30)).to_rfc3339();
     sqlx::query(
@@ -273,6 +310,7 @@ pub(crate) async fn create_session(
     .await?;
     Ok(SessionResponse {
         user_id: user_id.into(),
+        workspace_id,
         access_token: token,
         expires_at,
     })
@@ -301,12 +339,285 @@ pub(crate) async fn current_session(
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     let user_id = authenticated_user_or_agent(&headers, &state).await?;
-    let row = sqlx::query_as::<_, (String, String)>("SELECT id,username FROM users WHERE id = ?")
+    let row = sqlx::query_as::<_, (String, String, String, Option<String>, String)>("SELECT u.id,u.username,w.id,u.display_name,u.status FROM users u JOIN workspaces w ON w.owner_user_id=u.id WHERE u.id = ? AND u.status='active'")
         .bind(&user_id)
         .fetch_optional(&state.pool)
         .await?
         .ok_or(AppError::Unauthorized)?;
     Ok(Json(
-        serde_json::json!({ "userId": row.0, "username": row.1 }),
+        serde_json::json!({ "userId": row.0, "username": row.1, "workspaceId": row.2, "displayName": row.3, "status": row.4 }),
     ))
+}
+
+/// Recheck long-lived connections before processing or delivering user data.
+pub(crate) async fn user_is_active(pool: &SqlitePool, user_id: &str) -> bool {
+    identity_enabled(pool, user_id).await
+        && sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND status='active')",
+        )
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .map(|value| value != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod node_identity_tests {
+    use super::*;
+    #[tokio::test]
+    async fn paired_credentials_bind_two_owners_and_revoke_without_reassignment() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        for (user, device, token) in [("alice", "node-a", "token-a"), ("bob", "node-b", "token-b")]
+        {
+            sqlx::query("INSERT INTO users(id,username,password_hash) VALUES (?,?, 'test')")
+                .bind(user)
+                .bind(user)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO nodes(device_id,account_id,display_name,platform,node_version,credential_hash,created_at) VALUES (?,?,?,'linux','1',?,?)")
+                .bind(device).bind(user).bind(device).bind(hash_token(token)).bind(now()).execute(&pool).await.unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", format!("Node {token}").parse().unwrap());
+            assert_eq!(authenticated_user(&headers, &pool).await.unwrap(), user);
+            assert_eq!(
+                crate::node_control::agent_node_identity(&headers, &pool)
+                    .await
+                    .unwrap(),
+                (user.into(), device.into())
+            );
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Node token-a".parse().unwrap());
+        sqlx::query("UPDATE nodes SET revoked_at=? WHERE device_id='node-a'")
+            .bind(now())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(authenticated_user(&headers, &pool).await.is_err());
+        headers.insert("authorization", "Node token-b".parse().unwrap());
+        assert_eq!(authenticated_user(&headers, &pool).await.unwrap(), "bob");
+        sqlx::query("UPDATE users SET status='suspended' WHERE id='bob'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(authenticated_user(&headers, &pool).await.is_err());
+    }
+}
+
+fn identity_status_path() -> Option<String> {
+    std::env::var("ORIALIS_IDENTITY_STATUS_FILE")
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentitySnapshot {
+    version: u32,
+    issuer: String,
+    generated_at: chrono::DateTime<Utc>,
+    expires_at: chrono::DateTime<Utc>,
+    users: std::collections::HashMap<String, IdentityStatus>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityStatus {
+    enabled: bool,
+    revoked_before: Option<chrono::DateTime<Utc>>,
+}
+impl IdentitySnapshot {
+    fn current(&self) -> bool {
+        let timestamp = Utc::now();
+        self.version == 1
+            && self.generated_at <= timestamp
+            && self.expires_at > timestamp
+            && self.expires_at > self.generated_at
+    }
+    fn allows(&self, issuer: &str, subject: &str, issued_at: Option<&str>) -> bool {
+        if !self.current() || self.issuer != issuer {
+            return false;
+        }
+        let Some(status) = self.users.get(subject) else {
+            return false;
+        };
+        if !status.enabled {
+            return false;
+        }
+        match (status.revoked_before, issued_at) {
+            (Some(cutoff), Some(issued_at)) => {
+                chrono::DateTime::parse_from_rfc3339(issued_at).is_ok_and(|issued| issued > cutoff)
+            }
+            _ => true,
+        }
+    }
+}
+
+async fn read_identity_snapshot(path: &std::path::Path) -> Option<IdentitySnapshot> {
+    if !path.is_absolute() {
+        return None;
+    }
+    if tokio::fs::symlink_metadata(path)
+        .await
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let metadata = file.metadata().await.ok()?;
+    if !metadata.is_file() || metadata.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+            return None;
+        }
+    }
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    file.take(4 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    if bytes.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+async fn identity_allowed<'c>(
+    executor: impl sqlx::Executor<'c, Database = sqlx::Sqlite>,
+    user_id: &str,
+    issued_at: Option<&str>,
+) -> bool {
+    let Some(path) = identity_status_path() else {
+        return true;
+    };
+    let Some(snapshot) = read_identity_snapshot(std::path::Path::new(&path)).await else {
+        return false;
+    };
+    let Ok(identities) = sqlx::query_as::<_, (String, String)>(
+        "SELECT issuer,subject FROM oidc_identities WHERE user_id=?",
+    )
+    .bind(user_id)
+    .fetch_all(executor)
+    .await
+    else {
+        return false;
+    };
+    identities
+        .iter()
+        .any(|(issuer, subject)| snapshot.allows(issuer, subject, issued_at))
+}
+async fn identity_enabled(pool: &SqlitePool, user_id: &str) -> bool {
+    identity_allowed(pool, user_id, None).await
+}
+pub(crate) async fn identity_credential_allowed(
+    pool: &SqlitePool,
+    user_id: &str,
+    issued_at: &str,
+) -> bool {
+    identity_allowed(pool, user_id, Some(issued_at)).await
+}
+
+/// Use the caller's writer transaction so disable/revoke cannot race the mutation.
+pub(crate) async fn identity_credential_allowed_on_connection(
+    connection: &mut sqlx::SqliteConnection,
+    user_id: &str,
+    issued_at: &str,
+) -> bool {
+    let active = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND status='active')",
+    )
+    .bind(user_id)
+    .fetch_one(&mut *connection)
+    .await
+    .map(|value| value != 0)
+    .unwrap_or(false);
+    active && identity_allowed(connection, user_id, Some(issued_at)).await
+}
+
+#[cfg(test)]
+mod identity_status_tests {
+    use super::*;
+    fn snapshot() -> IdentitySnapshot {
+        let timestamp = Utc::now();
+        serde_json::from_value(serde_json::json!({
+            "version":1,"issuer":"https://auth.jxcz.top",
+            "generated_at":timestamp-chrono::Duration::seconds(1),
+            "expires_at":timestamp+chrono::Duration::seconds(60),
+            "users":{
+                "alice":{"enabled":true,"revoked_before":timestamp-chrono::Duration::seconds(10)},
+                "bob":{"enabled":false,"revoked_before":null}
+            }
+        }))
+        .unwrap()
+    }
+    #[test]
+    fn identity_snapshot_denies_disabled_unknown_expired_and_revoked_credentials() {
+        let mut snapshot = snapshot();
+        let timestamp = Utc::now();
+        let recent = timestamp.to_rfc3339();
+        let old = (timestamp - chrono::Duration::seconds(20)).to_rfc3339();
+        assert!(snapshot.allows("https://auth.jxcz.top", "alice", Some(&recent)));
+        assert!(!snapshot.allows("https://auth.jxcz.top", "alice", Some(&old)));
+        assert!(!snapshot.allows("https://auth.jxcz.top", "bob", Some(&recent)));
+        assert!(!snapshot.allows("https://auth.jxcz.top", "unknown", Some(&recent)));
+        assert!(!snapshot.allows("https://other.example", "alice", Some(&recent)));
+        assert!(snapshot.allows("https://auth.jxcz.top", "alice", None)); // new OIDC login may obtain a new session
+        snapshot.expires_at = timestamp - chrono::Duration::seconds(1);
+        assert!(!snapshot.allows("https://auth.jxcz.top", "alice", Some(&recent)));
+        snapshot.expires_at = timestamp + chrono::Duration::seconds(60);
+        snapshot.generated_at = timestamp + chrono::Duration::seconds(1);
+        assert!(!snapshot.allows("https://auth.jxcz.top", "alice", Some(&recent)));
+    }
+}
+
+/// The identity exporter may not have observed a subject created by this login yet.
+pub(crate) async fn await_identity_login(pool: &SqlitePool, user_id: &str) -> Result<(), AppError> {
+    let Some(path) = identity_status_path() else {
+        return Ok(());
+    };
+    let identities = sqlx::query_as::<_, (String, String)>(
+        "SELECT issuer,subject FROM oidc_identities WHERE user_id=?",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let snapshot = read_identity_snapshot(std::path::Path::new(&path))
+            .await
+            .filter(IdentitySnapshot::current)
+            .ok_or_else(|| AppError::ServiceUnavailable("identity status unavailable".into()))?;
+        let Some((issuer, subject)) = identities
+            .iter()
+            .find(|(issuer, _)| issuer == &snapshot.issuer)
+        else {
+            return Err(AppError::Unauthorized);
+        };
+        if snapshot.users.contains_key(subject) {
+            return if snapshot.allows(issuer, subject, None) {
+                Ok(())
+            } else {
+                Err(AppError::Unauthorized)
+            };
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AppError::ServiceUnavailable(
+                "identity initialization pending".into(),
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
 }

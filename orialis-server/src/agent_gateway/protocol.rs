@@ -9,6 +9,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Stable Agent device IDs use `<USER>_<DEVICE>_<Agent>`, for example
 /// `JXCZ_MBA_Hermes`. Case is intentionally not significant.
 pub fn is_valid_agent_device_id(value: &str) -> bool {
+    if let Some(node_id) = value.strip_prefix("dev_") {
+        return node_id.len() == 32 && node_id.bytes().all(|byte| byte.is_ascii_hexdigit());
+    }
     if value.len() > 80 {
         return false;
     }
@@ -246,6 +249,8 @@ pub enum GatewayMessage {
     #[serde(rename = "hello_ack")]
     HelloAck {
         version: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         capabilities: Vec<String>,
     },
@@ -856,7 +861,7 @@ impl fmt::Display for ProtocolError {
                 f.write_str("message is missing required fields or has invalid fields")
             }
             Self::InvalidDeviceId => {
-                f.write_str("device_id must use <USER>_<DEVICE>_<Agent> format")
+                f.write_str("device_id must use a paired Node ID or <USER>_<DEVICE>_<Agent> format")
             }
         }
     }
@@ -1005,32 +1010,77 @@ fn validate_message_text_or_attachments(
 
 fn validate_message(message: &GatewayMessage) -> Result<(), ProtocolError> {
     match message {
-        GatewayMessage::MemoryAnalyze { request_id, content, image_base64, source_urls, .. } => {
-            if request_id.trim().is_empty() || request_id.len() > 160
+        GatewayMessage::MemoryAnalyze {
+            request_id,
+            content,
+            image_base64,
+            source_urls,
+            ..
+        } => {
+            if request_id.trim().is_empty()
+                || request_id.len() > 160
                 || crate::memory_analysis::validate_input(content, image_base64.as_deref()).is_err()
-                || crate::memory_analysis::validate_source_urls(source_urls).is_err() {
+                || crate::memory_analysis::validate_source_urls(source_urls).is_err()
+            {
                 return Err(ProtocolError::InvalidMessage);
             }
         }
-        GatewayMessage::MemoryResult { request_id, content, error, category, source_url, video_status, video_summary, video_error, .. } => {
+        GatewayMessage::MemoryResult {
+            request_id,
+            content,
+            error,
+            category,
+            source_url,
+            video_status,
+            video_summary,
+            video_error,
+            ..
+        } => {
             validate_text(request_id)?;
-            if request_id.len() > 160 || content.as_ref().is_some_and(|text| text.trim().is_empty() || text.len() > 100_000)
-                || error.as_ref().is_some_and(|text| text.trim().is_empty() || text.len() > 4000)
+            if request_id.len() > 160
+                || content
+                    .as_ref()
+                    .is_some_and(|text| text.trim().is_empty() || text.len() > 100_000)
+                || error
+                    .as_ref()
+                    .is_some_and(|text| text.trim().is_empty() || text.len() > 4000)
                 || content.is_some() == error.is_some()
-                || !crate::memory_analysis::valid_metadata(category.as_deref(), source_url.as_deref(), video_status.as_deref(), video_summary.as_deref(), video_error.as_deref()) {
+                || !crate::memory_analysis::valid_metadata(
+                    category.as_deref(),
+                    source_url.as_deref(),
+                    video_status.as_deref(),
+                    video_summary.as_deref(),
+                    video_error.as_deref(),
+                )
+            {
                 return Err(ProtocolError::InvalidMessage);
             }
         }
-        GatewayMessage::SessionInfo { request_id, conversation_id, session_id, .. } => {
+        GatewayMessage::SessionInfo {
+            request_id,
+            conversation_id,
+            session_id,
+            ..
+        } => {
             for value in [request_id, conversation_id, session_id] {
                 validate_text(value)?;
-                if value.len() > 160 { return Err(ProtocolError::InvalidMessage); }
+                if value.len() > 160 {
+                    return Err(ProtocolError::InvalidMessage);
+                }
             }
         }
-        GatewayMessage::SessionReply { request_id, conversation_id, status, message, .. } => {
+        GatewayMessage::SessionReply {
+            request_id,
+            conversation_id,
+            status,
+            message,
+            ..
+        } => {
             for value in [request_id, conversation_id, status] {
                 validate_text(value)?;
-                if value.len() > 160 { return Err(ProtocolError::InvalidMessage); }
+                if value.len() > 160 {
+                    return Err(ProtocolError::InvalidMessage);
+                }
             }
             if message.as_ref().is_some_and(|text| text.len() > 4000) {
                 return Err(ProtocolError::InvalidMessage);
@@ -1228,10 +1278,14 @@ fn validate_event(message: &GatewayMessage) -> Result<(), ProtocolError> {
                 return Err(ProtocolError::InvalidMessage);
             }
         }
-        GatewayMessage::AgentComplete { run_id, message_id, .. } => {
+        GatewayMessage::AgentComplete {
+            run_id, message_id, ..
+        } => {
             validate_text(run_id)?;
-            if let Some(value) = message_id { validate_text(value)?; }
-        },
+            if let Some(value) = message_id {
+                validate_text(value)?;
+            }
+        }
         GatewayMessage::AgentError {
             run_id,
             code,
@@ -1967,6 +2021,13 @@ mod tests {
 
     #[test]
     fn agent_device_ids_follow_the_owner_device_agent_convention() {
+        assert!(is_valid_agent_device_id(
+            "dev_0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!is_valid_agent_device_id(
+            "dev_0123456789abcdef0123456789abcdeg"
+        ));
+        assert!(!is_valid_agent_device_id("dev_short"));
         assert!(is_valid_agent_device_id("JXCZ_MBA_Hermes"));
         assert!(is_valid_agent_device_id("JXCZ_WIN_Hermes"));
         assert!(is_valid_agent_device_id("jxcZ_mba_hermes"));
@@ -2143,9 +2204,18 @@ mod tests {
         let wire = serde_json::to_string(&original).unwrap();
         assert_eq!(parse_message(&wire).unwrap(), original);
         assert_eq!(serde_json::from_str::<Value>(&wire).unwrap()["seq"], 7);
-        assert_eq!(serde_json::from_str::<Value>(&wire).unwrap()["message_id"], "persisted-reply-1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&wire).unwrap()["message_id"],
+            "persisted-reply-1"
+        );
         let legacy = wire.replace(",\"message_id\":\"persisted-reply-1\"", "");
-        assert!(matches!(parse_message(&legacy).unwrap(), GatewayMessage::AgentComplete { message_id: None, .. }));
+        assert!(matches!(
+            parse_message(&legacy).unwrap(),
+            GatewayMessage::AgentComplete {
+                message_id: None,
+                ..
+            }
+        ));
     }
 
     #[test]

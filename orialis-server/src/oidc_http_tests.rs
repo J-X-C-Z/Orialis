@@ -463,6 +463,7 @@ async fn real_http_binding_login_and_rejection_paths() {
         serde_json::from_slice::<serde_json::Value>(&bob.bytes().await.unwrap()).unwrap()["userId"],
         "bob"
     );
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let target = "00000000-0000-4000-8000-000000000007";
     sqlx::query("INSERT INTO users(id,username,password_hash) VALUES (?,?,?)")
@@ -479,6 +480,7 @@ async fn real_http_binding_login_and_rejection_paths() {
         serde_json::json!({"enabled":true,"legacy_military_id":7,"user_id":target}).to_string(),
     )
     .unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&mapping_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::env::set_var("ORIALIS_OIDC_APPROVED_MAPPING_FILE", &mapping_file);
     for (subject, bad_nonce) in [
@@ -494,7 +496,10 @@ async fn real_http_binding_login_and_rejection_paths() {
             .query_pairs()
             .any(|(k, v)| k == "claims" && v.contains("legacy_military_id")));
         let redirect = authorization(&http, url, subject, bad_nonce).await;
-        callback(&http, redirect, &browser, false).await;
+        let code = callback(&http, redirect, &browser, !bad_nonce).await;
+        if let Some(code) = code {
+            assert_ne!(exchange_session(&http, &base, &code).await.0, target);
+        }
     }
     let (browser, url) = start(&http, &base, None, false).await;
     let redirect = authorization(&http, url, "auto-ok", false).await;
@@ -508,7 +513,7 @@ async fn real_http_binding_login_and_rejection_paths() {
             .fetch_one(&pool)
             .await
             .unwrap(),
-        3
+        5
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM oidc_identities WHERE user_id=?")

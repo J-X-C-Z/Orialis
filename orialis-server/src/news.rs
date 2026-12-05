@@ -34,6 +34,11 @@ pub(crate) fn router(
     });
     Router::new()
         .route("/api/v1/news/stream", get(news_stream))
+        .route("/api/v1/news/campus/items", get(get_campus_items))
+        .route(
+            "/api/v1/news/publish/campus/items",
+            post(publish_campus_items),
+        )
         .route("/api/v1/news/aihot/hot", get(get_public_cache))
         .route("/api/v1/news/aihot/items", get(get_public_cache))
         .route("/api/v1/news/aihot/events/{id}", get(get_aihot_event))
@@ -194,22 +199,15 @@ fn session_token(headers: &HeaderMap) -> Option<String> {
 }
 
 async fn session_user(state: &NewsState, headers: &HeaderMap) -> Result<String, NewsError> {
-    let Some(token) = session_token(headers) else {
+    let Some(_token) = session_token(headers) else {
         return Err(api_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
             "valid session required",
         ));
     };
-    sqlx::query_scalar::<_, String>(
-        "SELECT user_id FROM user_sessions WHERE token_hash=? AND revoked_at IS NULL AND expires_at>?",
-    )
-    .bind(token_hash(&token))
-    .bind(now())
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error", "news request failed"))?
-    .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "unauthorized", "valid session required"))
+    crate::auth::authenticated_user(headers, &state.pool).await
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "unauthorized", "valid session required"))
 }
 
 // Invalidation revisions come from persisted metadata. Reconnecting after a
@@ -218,8 +216,9 @@ async fn session_user(state: &NewsState, headers: &HeaderMap) -> Result<String, 
 async fn news_revision(state: &NewsState, user: &str) -> Result<String, sqlx::Error> {
     let public = sqlx::query_as::<_, (String, String, Option<String>, bool, Option<String>)>(
         "SELECT cache_key,updated_at,task_id,stale,error FROM news_cache
-         WHERE cache_key LIKE 'aihot:%' OR cache_key LIKE 'github:%' ORDER BY cache_key",
+         WHERE cache_key LIKE 'aihot:%' OR cache_key LIKE 'github:%' OR cache_key=? ORDER BY cache_key",
     )
+    .bind(format!("campus:{user}:items"))
     .fetch_all(&state.pool)
     .await?;
     let private = sqlx::query_as::<_, (String, String, String, String, String)>(
@@ -271,7 +270,7 @@ async fn news_stream(
                     .id(&revision)
                     .retry(std::time::Duration::from_secs(3))
                     .data(
-                        json!({"channels":["aihot","github","projects"],"revision":revision})
+                            json!({"channels":["aihot","github","projects","campus"],"revision":revision})
                             .to_string(),
                     );
                 return Some((
@@ -320,18 +319,9 @@ async fn publisher_user(state: &NewsState, headers: &HeaderMap) -> Result<String
             "publisher user binding is not configured",
         ));
     };
-    let exists = sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM users WHERE id=?)")
-        .bind(user_id)
-        .fetch_one(&state.pool)
-        .await
-        .map_err(|_| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "database_error",
-                "news request failed",
-            )
-        })?;
-    (exists != 0).then(|| user_id.to_owned()).ok_or_else(|| {
+    let allowed = crate::auth::user_is_active(&state.pool, user_id).await
+        && crate::auth::identity_credential_allowed(&state.pool, user_id, "1970-01-01T00:00:00Z").await;
+    allowed.then(|| user_id.to_owned()).ok_or_else(|| {
         api_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -632,6 +622,93 @@ async fn get_cache(state: &NewsState, key: &str, empty: Value, max_age: Duration
             error: Some("no published cache is available".into()),
         },
     }
+}
+
+async fn get_campus_items(
+    State(state): State<Arc<NewsState>>,
+    headers: HeaderMap,
+) -> Result<Json<Envelope>, NewsError> {
+    let user = session_user(&state, &headers).await?;
+    if state.publisher_user_id.as_deref() != Some(user.as_str()) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "user_scope_mismatch",
+            "information station is private to its publisher account",
+        ));
+    }
+    Ok(Json(
+        get_cache(
+            &state,
+            &format!("campus:{user}:items"),
+            json!({"items":[]}),
+            Duration::hours(24),
+        )
+        .await,
+    ))
+}
+
+fn valid_campus_items(result: &Value) -> bool {
+    result
+        .get("items")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().all(|item| {
+                ["id", "title"].iter().all(|key| {
+                    item.get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                }) && ["summary", "content", "source", "publishedAt"]
+                    .iter()
+                    .all(|key| item.get(*key).is_none_or(Value::is_string))
+                    && item.get("url").is_none_or(|value| {
+                        value.as_str().is_some_and(|value| {
+                            url::Url::parse(value).is_ok_and(|url| {
+                                matches!(url.scheme(), "http" | "https")
+                                    && url.host_str().is_some()
+                                    && url.username().is_empty()
+                                    && url.password().is_none()
+                            })
+                        })
+                    })
+            })
+        })
+}
+
+async fn publish_campus_items(
+    State(state): State<Arc<NewsState>>,
+    headers: HeaderMap,
+    Json(input): Json<PublishInput>,
+) -> Result<Json<Value>, NewsError> {
+    let owner = publisher_user(&state, &headers).await?;
+    if input.user_id.as_deref().is_some_and(|user| user != owner) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "user_scope_mismatch",
+            "userId must match the configured publisher user",
+        ));
+    }
+    if input.source != "local-message-hub" || !valid_campus_items(&input.result) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid_result", "information station requires local-message-hub items with id, title and safe HTTP URLs"));
+    }
+    if let Some(existing) = start_task(&state, &input, &owner, "campus/items").await? {
+        return Ok(Json(existing));
+    }
+    let write = sqlx::query("INSERT INTO news_cache(cache_key,data_json,updated_at,source,stale,error,task_id) VALUES (?,?,?,?,0,NULL,?) ON CONFLICT(cache_key) DO UPDATE SET data_json=excluded.data_json,updated_at=excluded.updated_at,source=excluded.source,stale=0,error=NULL,task_id=excluded.task_id")
+        .bind(format!("campus:{owner}:items"))
+        .bind(input.result.to_string())
+        .bind(input.generated_at.clone().unwrap_or_else(now))
+        .bind(&input.source)
+        .bind(&input.task_id)
+        .execute(&state.pool).await;
+    if write.is_err() {
+        fail_task(&state, &input.task_id, "cache write failed").await;
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "database_error",
+            "cache write failed",
+        ));
+    }
+    Ok(Json(finish_task(&state, &input, &input.result).await?))
 }
 
 async fn get_public_cache(
@@ -1671,6 +1748,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn campus_publish_is_private_idempotent_and_revision_scoped() {
+        let state = Arc::new(test_state().await);
+        let before_a = news_revision(&state, "user-a").await.unwrap();
+        let before_b = news_revision(&state, "user-b").await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer publisher-token"),
+        );
+        let make_input = || PublishInput {
+            task_id: "campus-1".into(),
+            source: "local-message-hub".into(),
+            generated_at: None,
+            result: json!({"items":[{"id":"notice-1","title":"Notice","url":"https://example.edu/notice","content":"Private notice"}]}),
+            user_id: None,
+            project_id: None,
+            period: None,
+            report_date: None,
+            idempotency_key: None,
+            error: None,
+        };
+        assert_eq!(
+            publish_campus_items(State(state.clone()), HeaderMap::new(), Json(make_input()))
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                publish_campus_items(State(state.clone()), headers.clone(), Json(make_input()))
+                    .await
+                    .unwrap()
+                    .0["status"],
+                "succeeded"
+            );
+        }
+        assert_ne!(news_revision(&state, "user-a").await.unwrap(), before_a);
+        assert_eq!(news_revision(&state, "user-b").await.unwrap(), before_b);
+        assert_eq!(
+            get_campus_items(State(state.clone()), HeaderMap::new())
+                .await
+                .err()
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Session session-b"),
+        );
+        assert_eq!(
+            get_campus_items(State(state.clone()), headers.clone())
+                .await
+                .err()
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Session session-a"),
+        );
+        let result = get_campus_items(State(state.clone()), headers)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(result.data["items"][0]["content"], "Private notice");
+        assert!(!result.stale);
+        assert!(valid_campus_items(&json!({"items":[]})));
+        for item in [
+            json!({"id":"x","title":""}),
+            json!({"id":"x","title":"x","url":"javascript:alert(1)"}),
+            json!({"id":"x","title":"x","content":3}),
+        ] {
+            assert!(!valid_campus_items(&json!({"items":[item]})));
+        }
+    }
+
+    #[tokio::test]
     async fn stream_reconciles_persisted_changes_and_honors_resume_revision() {
         use futures_util::StreamExt;
         let state = Arc::new(test_state().await);
@@ -1718,6 +1875,17 @@ mod tests {
             publisher_user_id: None,
         };
         assert_eq!(news_revision(&recreated, "user-a").await.unwrap(), updated);
+    }
+
+    #[tokio::test]
+    async fn disabled_account_cannot_use_news_session() {
+        let state = test_state().await;
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Session session-a"));
+        assert_eq!(session_user(&state, &headers).await.unwrap(), "user-a");
+        sqlx::query("UPDATE users SET status='disabled' WHERE id='user-a'")
+            .execute(&state.pool).await.unwrap();
+        assert_eq!(session_user(&state, &headers).await.unwrap_err().status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

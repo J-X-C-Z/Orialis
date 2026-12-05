@@ -1,4 +1,4 @@
-use super::{auth, now, AppError, AppState};
+use super::{auth, new_id, now, AppError, AppState};
 use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, HeaderValue},
@@ -391,8 +391,11 @@ async fn resolve_identity(
         return Err(AppError::Unauthorized);
     }
     if let Some(hash) = session_hash {
-        let user: String = sqlx::query_scalar("SELECT user_id FROM user_sessions WHERE token_hash=? AND revoked_at IS NULL AND expires_at>?")
+        let (user, issued_at): (String,String) = sqlx::query_as("SELECT s.user_id,s.created_at FROM user_sessions s JOIN users u ON u.id=s.user_id WHERE token_hash=? AND revoked_at IS NULL AND expires_at>? AND u.status='active'")
             .bind(hash).bind(now()).fetch_optional(pool).await?.ok_or(AppError::Unauthorized)?;
+        if !auth::identity_credential_allowed(pool, &user, &issued_at).await {
+            return Err(AppError::Unauthorized);
+        }
         let inserted = sqlx::query("INSERT INTO oidc_identities(issuer,subject,user_id) VALUES (?,?,?) ON CONFLICT DO NOTHING")
             .bind(issuer).bind(subject).bind(&user).execute(pool).await?.rows_affected();
         if inserted == 0 {
@@ -411,12 +414,32 @@ async fn resolve_identity(
         }
         Ok(user)
     } else {
-        sqlx::query_scalar("SELECT user_id FROM oidc_identities WHERE issuer=? AND subject=?")
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(user) = sqlx::query_scalar::<_, String>(
+            "SELECT user_id FROM oidc_identities WHERE issuer=? AND subject=?",
+        )
+        .bind(issuer)
+        .bind(subject)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            return Ok(user);
+        }
+        let user = new_id();
+        sqlx::query("INSERT INTO users(id,username,password_hash) VALUES (?,?,?)")
+            .bind(&user)
+            .bind(format!("oidc_{user}"))
+            .bind("oidc-only")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO oidc_identities(issuer,subject,user_id) VALUES (?,?,?)")
             .bind(issuer)
             .bind(subject)
-            .fetch_optional(pool)
-            .await?
-            .ok_or(AppError::Unauthorized)
+            .bind(&user)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(user)
     }
 }
 
@@ -434,6 +457,7 @@ pub(crate) async fn exchange(
     .fetch_optional(&state.pool)
     .await?
     .ok_or(AppError::Unauthorized)?;
+    auth::await_identity_login(&state.pool, &user).await?;
     let session = auth::create_session(&state.pool, &user).await?;
     let mut response = Json(session).into_response();
     response.headers_mut().insert(
@@ -485,6 +509,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_login_provisions_independent_space_idempotently() {
+        let (pool, _) = setup().await;
+        let first = resolve_identity(&pool, ISSUER, "new-subject", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve_identity(&pool, ISSUER, "new-subject", None)
+                .await
+                .unwrap(),
+            first
+        );
+        assert_ne!(first, "alice");
+        let owner: String =
+            sqlx::query_scalar("SELECT owner_user_id FROM workspaces WHERE owner_user_id=?")
+                .bind(&first)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(owner, first);
+    }
+
+    #[tokio::test]
     async fn binding_requires_live_local_session_and_rejects_identity_conflicts() {
         let (pool, _) = setup().await;
         sqlx::query(
@@ -495,9 +541,7 @@ mod tests {
         .unwrap();
         let alice = auth::hash_token("alice-token");
         let bob = auth::hash_token("bob-token");
-        assert!(resolve_identity(&pool, ISSUER, "subject-a", None)
-            .await
-            .is_err());
+
         assert!(resolve_identity(&pool, ISSUER, "subject-a", Some("bad"))
             .await
             .is_err());
