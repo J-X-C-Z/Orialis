@@ -1,3 +1,6 @@
 # Keep text files LF in the repository so `git diff --check` (CI hygiene)
 # does not flag every line of a Windows-saved file. Git detects binaries.
 * text=auto eol=lf
+
+# Applied in production with CRLF line endings; sqlx checksums raw bytes, so keep them exact.
+orialis-server/migrations/0024_personal_workspaces.sql -text whitespace=cr-at-eol
