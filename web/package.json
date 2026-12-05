@@ -7,9 +7,11 @@
     "dev": "vite --host 127.0.0.1 --port 4177 --strictPort",
     "build": "tsc --noEmit && vite build",
     "test": "tsx --test tests/*.test.ts",
-    "preview": "vite preview --host 127.0.0.1 --port 4177 --strictPort"
+    "preview": "vite preview --host 127.0.0.1 --port 4177 --strictPort",
+    "mock": "node scripts/mock-api.mjs"
   },
   "devDependencies": {
+    "@fontsource-variable/onest": "^5.3.1",
     "@types/node": "^22.18.0",
     "tsx": "^4.20.6",
     "typescript": "^5.9.3",
