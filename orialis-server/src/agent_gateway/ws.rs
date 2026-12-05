@@ -28,25 +28,39 @@ pub async fn upgrade(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    if let Err(status) = validate_agent_token(
-        &headers,
-        state.agent_device_token.as_deref(),
-        &state.metadata.environment,
-    ) {
-        let message = if status == StatusCode::SERVICE_UNAVAILABLE {
-            "Agent authentication is not configured on the server"
-        } else {
-            "valid Agent device token required"
-        };
-        return (
-            status,
-            Json(serde_json::json!({
-                "error": { "code": "unauthorized", "message": message }
-            })),
-        )
-            .into_response();
-    }
-    ws.on_upgrade(move |socket| handle_socket(state, socket))
+    let node = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("Node "));
+    let node_identity = if node {
+        match crate::node_control::agent_node_identity(&headers, &state.pool).await {
+            Ok(identity) => Some(identity),
+            Err(_) => {
+                return (StatusCode::UNAUTHORIZED, "valid node credential required").into_response()
+            }
+        }
+    } else {
+        if let Err(status) = validate_agent_token(
+            &headers,
+            state.agent_device_token.as_deref(),
+            &state.metadata.environment,
+        ) {
+            let message = if status == StatusCode::SERVICE_UNAVAILABLE {
+                "Agent authentication is not configured on the server"
+            } else {
+                "valid Agent device token required"
+            };
+            return (
+                status,
+                Json(serde_json::json!({
+                    "error": { "code": "unauthorized", "message": message }
+                })),
+            )
+                .into_response();
+        }
+        None
+    };
+    ws.on_upgrade(move |socket| handle_socket(state, socket, headers, node_identity))
         .into_response()
 }
 
@@ -112,7 +126,12 @@ mod auth_tests {
     }
 }
 
-async fn handle_socket(state: Arc<AppState>, mut socket: WebSocket) {
+async fn handle_socket(
+    state: Arc<AppState>,
+    mut socket: WebSocket,
+    headers: HeaderMap,
+    node_identity: Option<(String, String)>,
+) {
     let first_message = match tokio::time::timeout(HANDSHAKE_TIMEOUT, socket.next()).await {
         Ok(Some(Ok(Message::Text(text)))) => text.to_string(),
         Ok(Some(Ok(_))) => {
@@ -157,7 +176,23 @@ async fn handle_socket(state: Arc<AppState>, mut socket: WebSocket) {
         }
     };
 
-    let user_id = match resolve_agent_owner(&state).await {
+    if node_identity
+        .as_ref()
+        .is_some_and(|(_, device)| device != &hello.0)
+    {
+        let _ = send_error(
+            &mut socket,
+            "AGENT_DEVICE_REJECTED",
+            "device does not match paired credential",
+        )
+        .await;
+        return;
+    }
+    let user_id = match if let Some((owner, _)) = &node_identity {
+        Ok(Some(owner.clone()))
+    } else {
+        resolve_agent_owner(&state).await
+    } {
         Ok(Some(user_id)) => user_id,
         Ok(None) => {
             let _ = send_error(
@@ -179,6 +214,15 @@ async fn handle_socket(state: Arc<AppState>, mut socket: WebSocket) {
             return;
         }
     };
+    if !connection_authorized(&state, &headers, &node_identity, &user_id).await {
+        let _ = send_error(
+            &mut socket,
+            "AGENT_DEVICE_REJECTED",
+            "agent authorization expired",
+        )
+        .await;
+        return;
+    }
     if let Err(error) =
         register_agent_device(&state, &user_id, &hello.0, &hello.1, &hello.2, &hello.3).await
     {
@@ -204,10 +248,11 @@ async fn handle_socket(state: Arc<AppState>, mut socket: WebSocket) {
             command_tx,
         )
         .await;
-    if send_message(&mut socket, &super::server_hello_ack())
-        .await
-        .is_err()
-    {
+    let mut ack = super::server_hello_ack();
+    if let protocol::GatewayMessage::HelloAck { user_id: owner, .. } = &mut ack {
+        *owner = Some(user_id.clone());
+    }
+    if send_message(&mut socket, &ack).await.is_err() {
         state.agent.remove_connection(&connection_id).await;
         return;
     }
@@ -218,6 +263,7 @@ async fn handle_socket(state: Arc<AppState>, mut socket: WebSocket) {
     loop {
         tokio::select! {
             incoming = socket.next() => {
+                if !connection_authorized(&state, &headers, &node_identity, &user_id).await { break; }
                 match incoming {
                     Some(Ok(Message::Text(text))) => handle_text(&state, &mut socket, &user_id, &hello.0, text.to_string()).await,
                     Some(Ok(Message::Ping(payload))) => {
@@ -232,6 +278,7 @@ async fn handle_socket(state: Arc<AppState>, mut socket: WebSocket) {
                 }
             }
             command = command_rx.recv() => {
+                if !connection_authorized(&state, &headers, &node_identity, &user_id).await { break; }
                 match command {
                     Some(AgentCommand::Send(message)) => {
                         if send_message(&mut socket, &message).await.is_err() { break; }
@@ -240,6 +287,7 @@ async fn handle_socket(state: Arc<AppState>, mut socket: WebSocket) {
                 }
             }
             _ = maintenance.tick() => {
+                if !connection_authorized(&state, &headers, &node_identity, &user_id).await { break; }
                 for (request_id, session_id) in state.agent.expire_approvals(&hello.0).await {
                     let timeout = protocol::GatewayMessage::ApprovalResolve {
                         version: protocol::PROTOCOL_VERSION,
@@ -274,12 +322,32 @@ async fn handle_socket(state: Arc<AppState>, mut socket: WebSocket) {
     tracing::info!(device_id = %hello.0, platform = %hello.3, "Orialis Agent WebSocket connection closed");
 }
 
+async fn connection_authorized(
+    state: &AppState,
+    headers: &HeaderMap,
+    node_identity: &Option<(String, String)>,
+    user_id: &str,
+) -> bool {
+    if let Some(expected) = node_identity {
+        return crate::node_control::agent_node_identity(headers, &state.pool)
+            .await
+            .as_ref()
+            .ok()
+            == Some(expected);
+    }
+    crate::auth::user_is_active(&state.pool, user_id).await
+        && crate::auth::identity_credential_allowed(&state.pool, user_id, "1970-01-01T00:00:00Z")
+            .await
+}
+
 async fn resolve_agent_owner(state: &AppState) -> Result<Option<String>, sqlx::Error> {
     if let Some(user_id) = state.agent_user_id.as_deref() {
-        let exists = sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM users WHERE id=?)")
-            .bind(user_id)
-            .fetch_one(&state.pool)
-            .await?;
+        let exists = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND status='active')",
+        )
+        .bind(user_id)
+        .fetch_one(&state.pool)
+        .await?;
         return Ok((exists != 0).then(|| user_id.to_owned()));
     }
     let users =

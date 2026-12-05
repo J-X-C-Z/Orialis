@@ -3,8 +3,7 @@
 -- an initial owner instead of requiring an out-of-band SQL edit.
 ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'
     CHECK (role IN ('user', 'admin'));
-ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'
-    CHECK (status IN ('active', 'disabled'));
+-- users.status already exists (0024_personal_workspaces).
 
 UPDATE users
 SET role = 'admin'

@@ -165,7 +165,7 @@ pub(super) async fn sync_snapshot(
     .map(TaskRow::into_task)
     .collect();
     let projects = sqlx::query_as::<_, Project>(
-        "SELECT id,name,goal,description,color,status,start_date,due,next_action_task_id,manual_position,created_at,updated_at,version
+        "SELECT id,name,goal,description,color,category,status,start_date,due,next_action_task_id,manual_position,created_at,updated_at,version
          FROM projects WHERE user_id=? AND deleted_at IS NULL ORDER BY created_at",
     ).bind(&user_id).fetch_all(&mut *tx).await?;
     let calendar_events = sqlx::query_as::<_, Schedule>(
