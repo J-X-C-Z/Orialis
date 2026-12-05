@@ -237,11 +237,16 @@ pub async fn upgrade(
         )
             .into_response();
     };
-    ws.on_upgrade(move |socket| handle_socket(socket, state, user_id))
+    ws.on_upgrade(move |socket| handle_socket(socket, state, user_id, headers))
         .into_response()
 }
 
-async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, user_id: String) {
+async fn handle_socket(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    user_id: String,
+    headers: HeaderMap,
+) {
     let Some(Ok(Message::Text(text))) = tokio::time::timeout(HANDSHAKE_TIMEOUT, socket.next())
         .await
         .ok()
@@ -290,6 +295,14 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, user_id: Str
 
     let (mut updates, pending) = state.mobile.subscribe(&user_id).await;
     for envelope in pending {
+        if authenticated_user(&headers, &state.pool)
+            .await
+            .as_deref()
+            .ok()
+            != Some(user_id.as_str())
+        {
+            return;
+        }
         if send_envelope(&mut socket, envelope).await.is_err() {
             return;
         }
@@ -300,6 +313,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, user_id: Str
         tokio::select! {
             incoming = socket.next() => match incoming {
                 Some(Ok(Message::Text(text))) => {
+                    if authenticated_user(&headers, &state.pool).await.as_deref().ok() != Some(user_id.as_str()) { break; }
                     if handle_text(&mut socket, &state, &user_id, &connection_id, text.as_str()).await.is_err() { break; }
                 }
                 Some(Ok(Message::Ping(payload))) => {
@@ -311,6 +325,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, user_id: Str
             },
             update = updates.recv() => match update {
                 Ok(envelope) => {
+                    if authenticated_user(&headers, &state.pool).await.as_deref().ok() != Some(user_id.as_str()) { break; }
                     if send_envelope(&mut socket, envelope).await.is_err() { break; }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -324,6 +339,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, user_id: Str
                 Err(broadcast::error::RecvError::Closed) => break,
             },
             _ = heartbeat.tick() => {
+                if authenticated_user(&headers, &state.pool).await.as_deref().ok() != Some(user_id.as_str()) { break; }
                 if send_envelope(&mut socket, mobile_heartbeat()).await.is_err() { break; }
             }
         }

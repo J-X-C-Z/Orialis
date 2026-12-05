@@ -330,3 +330,47 @@ async fn authentication_hash_overload_remains_a_busy_error() {
         Err(AppError::ServiceUnavailable(message)) if message == "authentication capacity is busy")
     );
 }
+
+#[tokio::test]
+async fn personal_space_is_unique_and_disabled_user_loses_session() {
+    let pool = isolated_pool().await;
+    for user in ["space-a", "space-b"] {
+        sqlx::query("INSERT INTO users(id,username,password_hash) VALUES (?,?, 'test')")
+            .bind(user)
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let spaces: Vec<String> = sqlx::query_scalar("SELECT id FROM workspaces ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(spaces.len(), 2);
+    assert_ne!(spaces[0], spaces[1]);
+    assert!(
+        sqlx::query("INSERT INTO workspaces(id,owner_user_id) VALUES ('duplicate','space-a')")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    let session = auth::create_session(&pool, "space-a").await.unwrap();
+    let value = serde_json::to_value(session).unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "authorization",
+        format!("Session {}", value["accessToken"].as_str().unwrap())
+            .parse()
+            .unwrap(),
+    );
+    assert_eq!(
+        authenticated_user(&headers, &pool).await.unwrap(),
+        "space-a"
+    );
+    sqlx::query("UPDATE users SET status='disabled' WHERE id='space-a'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(authenticated_user(&headers, &pool).await.is_err());
+    assert!(auth::create_session(&pool, "space-a").await.is_err());
+}

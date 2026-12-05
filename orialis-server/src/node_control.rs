@@ -428,20 +428,15 @@ fn rfc3339(value: DateTime<Utc>) -> String {
 }
 
 async fn require_user(headers: &HeaderMap, state: &AppState) -> Result<String, NodeError> {
-    let token = headers
+    let _token = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Session "))
         .filter(|value| !value.is_empty())
         .ok_or_else(NodeError::unauthorized)?;
-    sqlx::query_scalar::<_, String>(
-        "SELECT user_id FROM user_sessions WHERE token_hash=? AND revoked_at IS NULL AND expires_at>?",
-    )
-    .bind(digest(token))
-    .bind(rfc3339(now()))
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(NodeError::unauthorized)
+    crate::auth::authenticated_user(headers, &state.pool)
+        .await
+        .map_err(|_| NodeError::unauthorized())
 }
 
 async fn start_pairing(
@@ -665,8 +660,8 @@ async fn complete_pairing(
 ) -> Result<Json<CompletePairingResponse>, NodeError> {
     request.node_identity.validate()?;
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let row = sqlx::query_as::<_, (String, String, String, String, Option<String>, i64)>(
-        "SELECT state, pairing_secret_hash, identity_json, expires_at, account_id, complete_attempts FROM node_pairings WHERE pairing_id=?",
+    let row = sqlx::query_as::<_, (String, String, String, String, Option<String>, i64, String)>(
+        "SELECT state, pairing_secret_hash, identity_json, expires_at, account_id, complete_attempts, created_at FROM node_pairings WHERE pairing_id=?",
     )
     .bind(&pairing_id)
     .fetch_optional(&mut *tx)
@@ -720,6 +715,9 @@ async fn complete_pairing(
         return Err(NodeError::bad_request());
     }
     let account_id = row.4.ok_or_else(NodeError::not_found)?;
+    if !crate::auth::identity_credential_allowed_on_connection(&mut tx, &account_id, &row.6).await {
+        return Err(NodeError::unauthorized());
+    }
     let device_id = format!("dev_{}", Uuid::new_v4().simple());
     let credential = random_secret();
     let created_at = rfc3339(now());
@@ -867,7 +865,14 @@ async fn heartbeat(
         "SELECT device_id,account_id,display_name,platform,node_version,created_at,last_seen_at,revoked_at,revocation_version,presence_state FROM nodes WHERE device_id=? AND credential_hash=?",
     )
     .bind(&device_id).bind(credential_hash).fetch_optional(&mut *tx).await?.ok_or_else(NodeError::unauthorized)?;
-    if row.revoked_at.is_some() {
+    if row.revoked_at.is_some()
+        || !crate::auth::identity_credential_allowed_on_connection(
+            &mut tx,
+            &row.account_id,
+            &row.created_at,
+        )
+        .await
+    {
         return Err(NodeError::unauthorized());
     }
     let heartbeat_at = now();
@@ -1118,7 +1123,10 @@ async fn authenticate_node(
         .ok_or_else(NodeError::unauthorized)?;
     let row = sqlx::query_as::<_, NodeRow>("SELECT device_id,account_id,display_name,platform,node_version,created_at,last_seen_at,revoked_at,revocation_version,presence_state FROM nodes WHERE device_id=? AND credential_hash=?")
         .bind(device_id).bind(digest(token)).fetch_optional(pool).await?.ok_or_else(NodeError::unauthorized)?;
-    if row.revoked_at.is_some() {
+    if row.revoked_at.is_some()
+        || !crate::auth::user_is_active(pool, &row.account_id).await
+        || !crate::auth::identity_credential_allowed(pool, &row.account_id, &row.created_at).await
+    {
         return Err(NodeError::unauthorized());
     }
     Ok(row)
@@ -1153,6 +1161,25 @@ async fn expire_node_leases(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         }
     }
     tx.commit().await
+}
+
+/// Agent gateways reuse the persisted pairing credential and its owner binding.
+pub(crate) async fn agent_node_identity(
+    headers: &HeaderMap,
+    pool: &SqlitePool,
+) -> Result<(String, String), crate::AppError> {
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Node "))
+        .filter(|v| !v.is_empty())
+        .ok_or(crate::AppError::Unauthorized)?;
+    let (owner, device, issued_at) = sqlx::query_as::<_, (String, String, String)>("SELECT n.account_id,n.device_id,n.created_at FROM nodes n JOIN users u ON u.id=n.account_id WHERE n.credential_hash=? AND n.revoked_at IS NULL AND u.status='active'")
+        .bind(digest(token)).fetch_optional(pool).await?.ok_or(crate::AppError::Unauthorized)?;
+    if !crate::auth::identity_credential_allowed(pool, &owner, &issued_at).await {
+        return Err(crate::AppError::Unauthorized);
+    }
+    Ok((owner, device))
 }
 
 #[cfg(test)]
@@ -1232,6 +1259,222 @@ mod tests {
             HeaderValue::from_str(&format!("Session {token}")).unwrap(),
         );
         headers
+    }
+
+    #[tokio::test]
+    async fn node_write_gate_rejects_disabled_and_pre_revocation_pairings() {
+        // Isolate the real snapshot environment setting from parallel libtest cases.
+        if std::env::var("ORIALIS_NODE_GATE_TEST_CHILD").as_deref() != Ok("1") {
+            let status = tokio::task::spawn_blocking(|| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "node_control::tests::node_write_gate_rejects_disabled_and_pre_revocation_pairings", "--nocapture"])
+                    .env("ORIALIS_NODE_GATE_TEST_CHILD", "1")
+                    .env_remove("ORIALIS_IDENTITY_STATUS_FILE")
+                    .status().unwrap()
+            }).await.unwrap();
+            assert!(status.success());
+            return;
+        }
+        let (state, owner, _, path) = test_state().await;
+        let snapshot_path = path.with_extension("identity.json");
+        std::fs::write(&snapshot_path, "{}").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if std::fs::metadata(&snapshot_path).unwrap().uid() != 0 {
+                eprintln!(
+                    "snapshot integration requires a root-owned fixture; run this case as root"
+                );
+                state.pool.close().await;
+                std::fs::remove_file(&snapshot_path).unwrap();
+                std::fs::remove_file(&path).unwrap();
+                return;
+            }
+        }
+        let mut state = match Arc::try_unwrap(state) {
+            Ok(state) => state,
+            Err(_) => panic!("fixture unexpectedly shared"),
+        };
+        state.pool.close().await;
+        state.pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&format!("sqlite://{}?mode=rw", path.display()))
+            .await
+            .unwrap();
+        let state = Arc::new(state);
+        let identity = NodeIdentity {
+            display_name: "gate-test".into(),
+            platform: "linux".into(),
+            node_version: "1".into(),
+        };
+        let old = rfc3339(now() - Duration::seconds(60));
+        sqlx::query("INSERT INTO nodes(device_id,account_id,display_name,platform,node_version,credential_hash,created_at) VALUES('gate-node',?,'test','linux','1',?,?)")
+            .bind(&owner).bind(digest("gate-credential")).bind(&old).execute(&state.pool).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Node gate-credential"),
+        );
+        async fn pending(
+            state: &AppState,
+            identity: &NodeIdentity,
+            id: &str,
+            created: &str,
+            owner: &str,
+        ) -> CompletePairingRequest {
+            let secret = format!("secret-{id}");
+            sqlx::query("INSERT INTO node_pairings(pairing_id,pairing_secret_hash,confirmation_code_hash,identity_json,state,account_id,expires_at,created_at,updated_at) VALUES (?,?,'unused',?,'confirmed',?,?,?,?)")
+                .bind(id).bind(digest(&secret)).bind(serde_json::to_string(identity).unwrap()).bind(owner)
+                .bind(rfc3339(now()+Duration::minutes(5))).bind(created).bind(created).execute(&state.pool).await.unwrap();
+            CompletePairingRequest {
+                pairing_secret: secret,
+                node_identity: identity.clone(),
+            }
+        }
+        let request = pending(&state, &identity, "old-pair", &old, &owner).await;
+        sqlx::query("UPDATE users SET status='disabled' WHERE id=?")
+            .bind(&owner)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            heartbeat(
+                State(state.clone()),
+                headers.clone(),
+                Path("gate-node".into()),
+                NodeJson(json!({}))
+            )
+            .await
+            .err()
+            .unwrap()
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            complete_pairing(
+                State(state.clone()),
+                Path("old-pair".into()),
+                NodeJson(request)
+            )
+            .await
+            .err()
+            .unwrap()
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
+        sqlx::query("UPDATE users SET status='active' WHERE id=?")
+            .bind(&owner)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO oidc_identities(issuer,subject,user_id) VALUES ('https://auth.jxcz.top','gate-subject',?)")
+            .bind(&owner).execute(&state.pool).await.unwrap();
+        let mut snapshot = json!({"version":1,"issuer":"https://auth.jxcz.top","generated_at":now()-Duration::seconds(1),"expires_at":now()+Duration::minutes(5),"users":{"gate-subject":{"enabled":true,"revoked_before":now()-Duration::seconds(30)}}});
+        std::fs::write(&snapshot_path, snapshot.to_string()).unwrap();
+        std::env::set_var("ORIALIS_IDENTITY_STATUS_FILE", &snapshot_path);
+        // An approval created before revocation cannot mint a fresh credential afterwards.
+        assert_eq!(
+            heartbeat(
+                State(state.clone()),
+                headers,
+                Path("gate-node".into()),
+                NodeJson(json!({}))
+            )
+            .await
+            .err()
+            .unwrap()
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            complete_pairing(
+                State(state.clone()),
+                Path("old-pair".into()),
+                NodeJson(CompletePairingRequest {
+                    pairing_secret: "secret-old-pair".into(),
+                    node_identity: identity.clone()
+                })
+            )
+            .await
+            .err()
+            .unwrap()
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM nodes")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM node_events")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap(),
+            0
+        );
+        let request = pending(&state, &identity, "fresh-pair", &rfc3339(now()), &owner).await;
+        // A one-connection pool proves validation does not acquire a second connection while holding the writer.
+        let fresh = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            complete_pairing(
+                State(state.clone()),
+                Path("fresh-pair".into()),
+                NodeJson(request),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+        let mut fresh_headers = HeaderMap::new();
+        fresh_headers.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Node {}", fresh.device_credential)).unwrap(),
+        );
+        let beat = heartbeat(
+            State(state.clone()),
+            fresh_headers.clone(),
+            Path(fresh.device_id.clone()),
+            NodeJson(json!({})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(beat.0.status, "online");
+        snapshot["users"]["gate-subject"]["enabled"] = json!(false);
+        std::fs::write(&snapshot_path, snapshot.to_string()).unwrap();
+        let request = pending(&state, &identity, "disabled-pair", &rfc3339(now()), &owner).await;
+        assert_eq!(
+            complete_pairing(
+                State(state.clone()),
+                Path("disabled-pair".into()),
+                NodeJson(request)
+            )
+            .await
+            .err()
+            .unwrap()
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            heartbeat(
+                State(state.clone()),
+                fresh_headers,
+                Path(fresh.device_id),
+                NodeJson(json!({}))
+            )
+            .await
+            .err()
+            .unwrap()
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
+        std::env::remove_var("ORIALIS_IDENTITY_STATUS_FILE");
+        state.pool.close().await;
+        std::fs::remove_file(snapshot_path).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

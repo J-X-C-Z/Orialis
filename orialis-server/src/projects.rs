@@ -9,6 +9,7 @@ pub(super) struct Project {
     goal: Option<String>,
     description: Option<String>,
     color: Option<String>,
+    category: String,
     status: String,
     start_date: Option<String>,
     due: Option<String>,
@@ -27,6 +28,8 @@ pub(super) struct ProjectInput {
     goal: Option<String>,
     description: Option<String>,
     color: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    category: Option<PatchValue<Value>>,
     status: Option<String>,
     start_date: Option<String>,
     due: Option<String>,
@@ -46,6 +49,8 @@ pub(super) struct ProjectPatch {
     description: Option<PatchValue<String>>,
     #[serde(default, deserialize_with = "deserialize_patch")]
     color: Option<PatchValue<String>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    category: Option<PatchValue<Value>>,
     #[serde(default, deserialize_with = "deserialize_patch")]
     status: Option<PatchValue<String>>,
     #[serde(default, deserialize_with = "deserialize_patch")]
@@ -168,16 +173,12 @@ pub(super) async fn list_projects(
     }
     let status = query.status.filter(|value| !value.trim().is_empty());
     if let Some(status) = &status {
-        if !matches!(status.as_str(), "active" | "completed" | "archived") {
-            return Err(AppError::BadRequest(
-                "status must be active, completed, or archived".into(),
-            ));
-        }
+        validate_project_status(status)?;
     }
     let cursor = query.after.map(decode_project_cursor).transpose()?;
     let fetch_limit = limit + 1;
     let mut projects = sqlx::query_as::<_, Project>(
-        "SELECT id,name,goal,description,color,status,start_date,due,next_action_task_id,manual_position,created_at,updated_at,version
+        "SELECT id,name,goal,description,color,category,status,start_date,due,next_action_task_id,manual_position,created_at,updated_at,version
          FROM projects
          WHERE user_id=? AND deleted_at IS NULL
            AND (? IS NULL OR status=?)
@@ -244,7 +245,7 @@ where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
     sqlx::query_as::<_, Project>(
-        "SELECT id,name,goal,description,color,status,start_date,due,next_action_task_id,manual_position,created_at,updated_at,version
+        "SELECT id,name,goal,description,color,category,status,start_date,due,next_action_task_id,manual_position,created_at,updated_at,version
          FROM projects WHERE user_id=? AND id=? AND deleted_at IS NULL",
     ).bind(user_id).bind(id).fetch_optional(executor).await?.ok_or(AppError::NotFound)
 }
@@ -266,6 +267,8 @@ pub(super) async fn create_project(
     }
     let status = input.status.as_deref().unwrap_or("active");
     validate_project_status(status)?;
+    let category = resolve_required(input.category, Value::String("general".into()), "category")?;
+    let category = validate_project_category(&category)?;
     if input.next_action_task_id.is_some() {
         return Err(AppError::BadRequest(
             "nextActionTaskId must be null when creating a project".into(),
@@ -277,8 +280,8 @@ pub(super) async fn create_project(
     validate_entity_id("id", &id)?;
     let timestamp = now();
     let mut tx = state.pool.begin().await?;
-    sqlx::query("INSERT INTO projects (id,user_id,name,goal,description,color,status,start_date,due,next_action_task_id,manual_position,created_at,updated_at,version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1) ON CONFLICT(id) DO NOTHING")
-        .bind(&id).bind(&user_id).bind(input.name.trim()).bind(input.goal).bind(input.description).bind(input.color).bind(status).bind(input.start_date).bind(input.due).bind(None::<String>).bind(input.manual_position).bind(&timestamp).bind(&timestamp).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO projects (id,user_id,name,goal,description,color,category,status,start_date,due,next_action_task_id,manual_position,created_at,updated_at,version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1) ON CONFLICT(id) DO NOTHING")
+        .bind(&id).bind(&user_id).bind(input.name.trim()).bind(input.goal).bind(input.description).bind(input.color).bind(category).bind(status).bind(input.start_date).bind(input.due).bind(None::<String>).bind(input.manual_position).bind(&timestamp).bind(&timestamp).execute(&mut *tx).await?;
     let project = fetch_project(&mut *tx, &user_id, &id).await?;
     append_event(
         &mut *tx,
@@ -315,6 +318,8 @@ pub(super) async fn update_project(
     let goal = resolve_nullable(input.goal, current.goal);
     let description = resolve_nullable(input.description, current.description);
     let color = resolve_nullable(input.color, current.color);
+    let category = resolve_required(input.category, Value::String(current.category), "category")?;
+    let category = validate_project_category(&category)?;
     let status = resolve_required(input.status, current.status, "status")?;
     let start_date = resolve_nullable(input.start_date, current.start_date);
     let due = resolve_nullable(input.due, current.due);
@@ -330,8 +335,8 @@ pub(super) async fn update_project(
     validate_date("startDate", start_date.as_deref())?;
     validate_date("due", due.as_deref())?;
     let mut tx = state.pool.begin().await?;
-    let result = sqlx::query("UPDATE projects SET name=?,goal=?,description=?,color=?,status=?,start_date=?,due=?,next_action_task_id=?,manual_position=?,updated_at=?,version=version+1 WHERE user_id=? AND id=? AND version=?")
-        .bind(name.trim()).bind(goal).bind(description).bind(color).bind(status).bind(start_date).bind(due).bind(next_action_task_id).bind(manual_position).bind(now()).bind(&user_id).bind(&id).bind(input.base_version).execute(&mut *tx).await?;
+    let result = sqlx::query("UPDATE projects SET name=?,goal=?,description=?,color=?,category=?,status=?,start_date=?,due=?,next_action_task_id=?,manual_position=?,updated_at=?,version=version+1 WHERE user_id=? AND id=? AND version=?")
+        .bind(name.trim()).bind(goal).bind(description).bind(color).bind(category).bind(status).bind(start_date).bind(due).bind(next_action_task_id).bind(manual_position).bind(now()).bind(&user_id).bind(&id).bind(input.base_version).execute(&mut *tx).await?;
     if result.rows_affected() != 1 {
         return Err(AppError::Conflict("project version changed".into()));
     }
@@ -500,13 +505,29 @@ fn validate_milestone(title: &str, due: Option<&str>, position: i64) -> Result<(
 }
 
 fn validate_project_status(status: &str) -> Result<(), AppError> {
-    if matches!(status, "active" | "completed" | "archived") {
+    if matches!(status, "not_started" | "active" | "completed" | "archived") {
         Ok(())
     } else {
         Err(AppError::BadRequest(
-            "status must be active, completed, or archived".into(),
+            "status must be not_started, active, completed, or archived".into(),
         ))
     }
+}
+
+fn validate_project_category(value: &Value) -> Result<&str, AppError> {
+    // Keep future tokens intact; category is independent of the display color.
+    let category = value.as_str().unwrap_or("");
+    if !(1..=64).contains(&category.len())
+        || !category.starts_with(|c: char| c.is_ascii_lowercase())
+        || !category
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+    {
+        return Err(AppError::BadRequest(
+            "category must match [a-z][a-z0-9_-]{0,63}".into(),
+        ));
+    }
+    Ok(category)
 }
 
 async fn ensure_project_next_action(

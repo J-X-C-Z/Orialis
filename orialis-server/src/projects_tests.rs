@@ -67,6 +67,8 @@ impl TestServer {
                     .delete(delete_milestone),
             )
             .route("/api/v1/calendar-events", post(create_event))
+            .route("/api/v1/sync/snapshot", get(sync_snapshot))
+            .route("/api/v1/sync/events", get(sync_events))
             .route(
                 "/api/v1/calendar-events/{id}",
                 axum::routing::delete(delete_event),
@@ -164,6 +166,300 @@ impl Drop for TestServer {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+#[tokio::test]
+async fn project_categories_and_status_round_trip_through_writes_snapshot_and_pull() {
+    let server = TestServer::new().await;
+    let legacy = server
+        .expect(
+            "POST",
+            "/api/v1/projects",
+            Some(json!({"name":"Legacy"})),
+            None,
+            201,
+        )
+        .await;
+    assert_eq!(legacy["category"], "general");
+    assert_eq!(legacy["status"], "active");
+
+    for category in [
+        "course",
+        "transit",
+        "leisure",
+        "work",
+        "health",
+        "life",
+        "general",
+        "future_category-v2",
+    ] {
+        let project = server.expect(
+            "POST", "/api/v1/projects",
+            Some(json!({"id":category,"name":category,"category":category,"status":"not_started","color":"#123456"})),
+            None, 201,
+        ).await;
+        assert_eq!(project["category"], category);
+        assert_eq!(project["status"], "not_started");
+        let path = format!("/api/v1/projects/{category}");
+        let patched = server
+            .expect(
+                "PATCH",
+                &path,
+                Some(json!({"baseVersion":1,"name":"Legacy client edit"})),
+                None,
+                200,
+            )
+            .await;
+        assert_eq!(patched["category"], category);
+        assert_eq!(patched["status"], "not_started");
+        assert_eq!(patched["color"], "#123456");
+        let summary = server
+            .expect("GET", &format!("{path}/summary"), None, None, 200)
+            .await;
+        assert_eq!(summary["project"], patched);
+    }
+    let listed = server
+        .expect(
+            "GET",
+            "/api/v1/projects?status=not_started",
+            None,
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 8);
+    let snapshot = server
+        .expect("GET", "/api/v1/sync/snapshot", None, None, 200)
+        .await;
+    for project in listed["items"].as_array().unwrap() {
+        assert!(snapshot["projects"].as_array().unwrap().contains(project));
+    }
+    let pulled = server
+        .expect("GET", "/api/v1/sync/events?after=0", None, None, 200)
+        .await;
+    assert_eq!(pulled["nextCursor"], snapshot["cursor"]);
+    for event in pulled["events"].as_array().unwrap() {
+        let payload: Value = serde_json::from_str(event["payloadJson"].as_str().unwrap()).unwrap();
+        let id = payload["id"].as_str().unwrap();
+        assert_eq!(
+            payload["category"],
+            if id == legacy["id"].as_str().unwrap() {
+                "general"
+            } else {
+                id
+            }
+        );
+    }
+
+    for (index, status) in ["active", "completed", "archived", "not_started"]
+        .iter()
+        .enumerate()
+    {
+        let patched = server
+            .expect(
+                "PATCH",
+                "/api/v1/projects/future_category-v2",
+                Some(json!({"baseVersion":index + 2,"status":status})),
+                None,
+                200,
+            )
+            .await;
+        assert_eq!(patched["status"], *status);
+        assert_eq!(patched["category"], "future_category-v2");
+    }
+    let cursor = server.events().await.last().unwrap().0;
+    let changed = server
+        .expect(
+            "PATCH",
+            "/api/v1/projects/future_category-v2",
+            Some(json!({"baseVersion":6,"category":"course"})),
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(changed["category"], "course");
+    assert_eq!(changed["color"], "#123456");
+    let snapshot = server
+        .expect("GET", "/api/v1/sync/snapshot", None, None, 200)
+        .await;
+    assert!(snapshot["projects"].as_array().unwrap().contains(&changed));
+    let pulled = server
+        .expect(
+            "GET",
+            &format!("/api/v1/sync/events?after={cursor}"),
+            None,
+            None,
+            200,
+        )
+        .await;
+    let payload: Value =
+        serde_json::from_str(pulled["events"][0]["payloadJson"].as_str().unwrap()).unwrap();
+    assert_eq!(payload, changed);
+}
+
+#[tokio::test]
+async fn invalid_project_categories_return_400_without_writes_or_sync_events() {
+    let server = TestServer::new().await;
+    server
+        .expect(
+            "POST",
+            "/api/v1/projects",
+            Some(json!({"id":"valid","name":"Valid","category":"work"})),
+            None,
+            201,
+        )
+        .await;
+    let events = server.events().await;
+    for category in [
+        json!(null),
+        json!(""),
+        json!(" "),
+        json!(" work"),
+        json!("work "),
+        json!("Work"),
+        json!("1work"),
+        json!("work/health"),
+        json!("work\n"),
+        json!("课"),
+        json!("a".repeat(65)),
+        json!(4),
+        json!(true),
+        json!([]),
+        json!({}),
+    ] {
+        for (method, path, body) in [
+            (
+                "POST",
+                "/api/v1/projects",
+                json!({"name":"Invalid","category":category}),
+            ),
+            (
+                "PATCH",
+                "/api/v1/projects/valid",
+                json!({"baseVersion":1,"category":category}),
+            ),
+        ] {
+            let error = server.expect(method, path, Some(body), None, 400).await;
+            assert_eq!(error["error"]["code"], "bad_request");
+        }
+    }
+    for status in ["pending", "NOT_STARTED", ""] {
+        server
+            .expect(
+                "POST",
+                "/api/v1/projects",
+                Some(json!({"name":"Invalid","status":status})),
+                None,
+                400,
+            )
+            .await;
+        server
+            .expect(
+                "PATCH",
+                "/api/v1/projects/valid",
+                Some(json!({"baseVersion":1,"status":status})),
+                None,
+                400,
+            )
+            .await;
+    }
+    assert_eq!(server.events().await, events);
+    let valid = server
+        .expect("GET", "/api/v1/projects/valid/summary", None, None, 200)
+        .await;
+    assert_eq!(valid["project"]["category"], "work");
+    assert_eq!(valid["project"]["version"], 1);
+}
+
+#[tokio::test]
+async fn project_category_migration_preserves_legacy_rows_and_references() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let all = sqlx::migrate!("./migrations");
+    let legacy = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            all.iter().filter(|m| m.version <= 22).cloned().collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    legacy.run(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users (id,username,password_hash) VALUES ('owner','owner','test')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (id, status) in [
+        ("p-active", "active"),
+        ("p-completed", "completed"),
+        ("p-archived", "archived"),
+    ] {
+        sqlx::query("INSERT INTO projects (id,user_id,name,goal,description,status,start_date,due,color,next_action_task_id,deleted_at,created_at,updated_at,version,manual_position) VALUES (?,'owner',?,'Goal','Description',?,'2026-01-01','2026-12-01','#123456','linked-task','2026-10-01','2026-01-01','2026-10-01',9,42)")
+            .bind(id).bind(id).bind(status).execute(&pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO tasks (id,user_id,title,project_id,version,manual_position,deleted_at) VALUES ('linked-task','owner','Task','p-active',4,7,'2026-10-01')").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO project_milestones (id,project_id,title,completed,completed_at,position,deleted_at,version) VALUES ('milestone','p-active','Milestone',1,'2026-09-01',3,'2026-10-01',5)").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO news_project_reports (user_id,project_key,project_id,period,report_date,report_json,source,task_id,generated_at,updated_at) VALUES ('owner','key','p-active','daily','2026-10-01','{\"keep\":true}','test','report','2026-10-01','2026-10-01')").execute(&pool).await.unwrap();
+    let projects_query = "SELECT json_group_array(json_array(id,user_id,name,goal,description,status,start_date,due,color,next_action_task_id,deleted_at,created_at,updated_at,version,manual_position)) FROM (SELECT * FROM projects ORDER BY id)";
+    let before: String = sqlx::query_scalar(projects_query)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    all.run(&pool).await.unwrap();
+    assert_eq!(
+        before,
+        sqlx::query_scalar::<_, String>(projects_query)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM projects WHERE category='general'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        3
+    );
+    let task: (String, i64, i64, String) = sqlx::query_as(
+        "SELECT project_id,version,manual_position,deleted_at FROM tasks WHERE id='linked-task'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(task, ("p-active".into(), 4, 7, "2026-10-01".into()));
+    let milestone: (String, i64, i64, String) = sqlx::query_as("SELECT project_id,version,position,deleted_at FROM project_milestones WHERE id='milestone'").fetch_one(&pool).await.unwrap();
+    assert_eq!(milestone, ("p-active".into(), 5, 3, "2026-10-01".into()));
+    let report: (String, String) = sqlx::query_as(
+        "SELECT project_id,report_json FROM news_project_reports WHERE project_key='key'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(report, ("p-active".into(), "{\"keep\":true}".into()));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("PRAGMA foreign_keys")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .is_empty());
+    sqlx::query("UPDATE projects SET status='not_started' WHERE id='p-active'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query("UPDATE projects SET status='pending' WHERE id='p-active'")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    all.run(&pool).await.unwrap();
 }
 
 #[tokio::test]

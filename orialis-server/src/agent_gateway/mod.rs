@@ -52,6 +52,7 @@ pub(crate) const SERVER_CAPABILITIES: &[&str] = &[
 
 pub(crate) fn server_hello_ack() -> protocol::GatewayMessage {
     protocol::GatewayMessage::HelloAck {
+        user_id: None,
         version: protocol::PROTOCOL_VERSION,
         capabilities: SERVER_CAPABILITIES
             .iter()

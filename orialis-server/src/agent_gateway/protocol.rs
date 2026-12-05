@@ -9,6 +9,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Stable Agent device IDs use `<USER>_<DEVICE>_<Agent>`, for example
 /// `JXCZ_MBA_Hermes`. Case is intentionally not significant.
 pub fn is_valid_agent_device_id(value: &str) -> bool {
+    if let Some(node_id) = value.strip_prefix("dev_") {
+        return node_id.len() == 32 && node_id.bytes().all(|byte| byte.is_ascii_hexdigit());
+    }
     if value.len() > 80 {
         return false;
     }
@@ -272,6 +275,8 @@ pub enum GatewayMessage {
     #[serde(rename = "hello_ack")]
     HelloAck {
         version: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         capabilities: Vec<String>,
     },
@@ -886,7 +891,7 @@ impl fmt::Display for ProtocolError {
                 f.write_str("message is missing required fields or has invalid fields")
             }
             Self::InvalidDeviceId => {
-                f.write_str("device_id must use <USER>_<DEVICE>_<Agent> format")
+                f.write_str("device_id must use a paired Node ID or <USER>_<DEVICE>_<Agent> format")
             }
         }
     }
@@ -2103,6 +2108,13 @@ mod tests {
 
     #[test]
     fn agent_device_ids_follow_the_owner_device_agent_convention() {
+        assert!(is_valid_agent_device_id(
+            "dev_0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!is_valid_agent_device_id(
+            "dev_0123456789abcdef0123456789abcdeg"
+        ));
+        assert!(!is_valid_agent_device_id("dev_short"));
         assert!(is_valid_agent_device_id("JXCZ_MBA_Hermes"));
         assert!(is_valid_agent_device_id("JXCZ_WIN_Hermes"));
         assert!(is_valid_agent_device_id("jxcZ_mba_hermes"));
