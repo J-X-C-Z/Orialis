@@ -77,6 +77,7 @@ Flutter 客户端提供原生结构化回复；Web 当前提供基础聊天，�
 - [备份与恢复](docs/backup-restore.md)
 - [架构与开发入口](docs/architecture.md)
 - [HTTP API](docs/api-v1.md) · [同步协议](docs/sync.md)
+- [MCP 服务端](docs/mcp/README.md) · [ChatGPT](docs/mcp/chatgpt.md) · [Gemini](docs/mcp/gemini.md)
 - [Web 客户端](web/README.md) · [手环连接](mobile/lib/features/wear/README.md)
 
 问题与建议请提交到 [GitHub Issues](https://github.com/J-X-C-Z/Orialis/issues)。反馈时说明应用版本、系统版本、操作步骤和错误提示，勿附账号口令或 token。

@@ -3,6 +3,8 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY orialis-core ./orialis-core
 COPY orialis-server ./orialis-server
+COPY integrations/rust-agent/src/domain_tools.rs ./integrations/rust-agent/src/domain_tools.rs
+COPY integrations/rust-agent/src/domain_tools/upstream_contract.json ./integrations/rust-agent/src/domain_tools/upstream_contract.json
 RUN cargo build --locked --release -p orialis-server
 
 FROM debian:bookworm-slim

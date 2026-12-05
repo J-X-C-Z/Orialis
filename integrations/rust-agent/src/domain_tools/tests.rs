@@ -1,16 +1,16 @@
 use super::*;
 use axum::{
-    Router,
-    body::{Body, to_bytes},
+    body::{to_bytes, Body},
     extract::{Request, State},
     http::{Response, StatusCode},
     routing::any,
+    Router,
 };
 use std::{
     collections::VecDeque,
     sync::{
-        Mutex,
         atomic::{AtomicUsize, Ordering},
+        Mutex,
     },
 };
 use tokio::task::JoinHandle;
@@ -241,11 +241,9 @@ async fn every_single_tool_uses_real_route_method_and_scoped_headers() {
         }
         if name == "create_schedule" {
             assert_eq!(result["schedule"]["id"], "saved");
-            assert!(
-                request.body["id"]
-                    .as_str()
-                    .is_some_and(|v| Uuid::parse_str(v).is_ok())
-            );
+            assert!(request.body["id"]
+                .as_str()
+                .is_some_and(|v| Uuid::parse_str(v).is_ok()));
         }
         if name == "create_calendar_event" {
             assert_eq!(result["result"]["id"], "saved");
@@ -353,11 +351,9 @@ async fn schedule_reader_follows_collections_and_rejects_loops_and_malformed_pag
         let result = fake.client().execute(name, json!({"id":"wanted"})).await;
         assert_eq!(result["result"]["title"], "Found");
         assert_eq!(fake.requests().len(), 2);
-        assert!(
-            fake.requests()[1]
-                .uri
-                .ends_with("?after=next%2Bpage&limit=100")
-        );
+        assert!(fake.requests()[1]
+            .uri
+            .ends_with("?after=next%2Bpage&limit=100"));
     }
     for (pages, expected) in [
         (
@@ -735,12 +731,10 @@ async fn news_validation_and_missing_separate_credentials_never_write() {
     let result = no_publisher
         .execute("news.publish", json!({"dataset":"aihot.hot","result":[]}))
         .await;
-    assert!(
-        result["error"]
-            .as_str()
-            .unwrap()
-            .contains("ORIALIS_NEWS_PUBLISHER_TOKEN")
-    );
+    assert!(result["error"]
+        .as_str()
+        .unwrap()
+        .contains("ORIALIS_NEWS_PUBLISHER_TOKEN"));
     let no_device =
         DomainClient::new(&fake.url, "User_Test_Hermes", "", Some("publisher-secret")).unwrap();
     assert_eq!(
@@ -884,15 +878,13 @@ fn url_and_credentials_reject_unsafe_config_and_debug_never_contains_tokens() {
     ] {
         assert!(DomainClient::new(url, "User_Test_Hermes", "secret", None).is_err());
     }
-    assert!(
-        DomainClient::new(
-            "http://example.test",
-            "User_Test_Hermes",
-            "secret\r\nX-Injected: x",
-            None
-        )
-        .is_err()
-    );
+    assert!(DomainClient::new(
+        "http://example.test",
+        "User_Test_Hermes",
+        "secret\r\nX-Injected: x",
+        None
+    )
+    .is_err());
     assert!(DomainClient::new("http://example.test", "x\r\n", "secret", None).is_err());
     let client = DomainClient::new(
         "wss://example.test/path?token=hidden",
@@ -1206,13 +1198,11 @@ async fn real_server_all_39_tools_crud_news_owner_scope_and_versions() {
     )
     .await;
     let conversations = real_call(&client, &mut covered, "list_conversations", json!({})).await;
-    assert!(
-        conversations["result"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c["id"] == "c1")
-    );
+    assert!(conversations["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "c1"));
     real_call(
         &client,
         &mut covered,
@@ -1362,8 +1352,8 @@ async fn real_server_all_39_tools_crud_news_owner_scope_and_versions() {
 }
 
 #[tokio::test]
-async fn publisher_preserves_big_integers_normalizes_float_literals_and_rejects_nonfinite_exponents()
- {
+async fn publisher_preserves_big_integers_normalizes_float_literals_and_rejects_nonfinite_exponents(
+) {
     let raw: Value = serde_json::from_str(
         r#"{"a":1.0000,"b":1.23e0005,"c":-0,"d":-0.0,"n":18446744073709551616}"#,
     )

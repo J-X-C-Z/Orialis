@@ -1,19 +1,29 @@
+mod admin;
+#[cfg(test)]
+mod admin_tests;
 mod agent_gateway;
 mod attachments;
 mod auth;
 mod calendar;
 mod config;
 mod health;
-mod mobile_realtime;
+mod mcp;
+#[cfg(test)]
+mod mcp_tests;
 mod memory_analysis;
 mod memory_records;
-mod screen_memories;
+mod mobile_realtime;
 mod news;
 mod node_control;
 mod oidc;
 mod projects;
+mod screen_memories;
 mod sync;
 mod tasks;
+
+#[allow(dead_code)]
+#[path = "../../integrations/rust-agent/src/domain_tools.rs"]
+mod agent_domain_tools;
 // Experimental platform storage helper. Compiled with the server crate, but
 // currently has no production caller and protects no route.
 #[allow(dead_code)]
@@ -90,6 +100,7 @@ struct AppState {
 enum AppError {
     BadRequest(String),
     Unauthorized,
+    Forbidden(String),
     Conflict(String),
     ServiceUnavailable(String),
     NotFound,
@@ -111,6 +122,7 @@ impl IntoResponse for AppError {
                 "unauthorized",
                 "valid session required".to_string(),
             ),
+            Self::Forbidden(message) => (StatusCode::FORBIDDEN, "forbidden", message),
             Self::Conflict(message) => (StatusCode::CONFLICT, "conflict", message),
             Self::ServiceUnavailable(message) => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -397,6 +409,8 @@ async fn main() {
         .route("/api/v1/meta", get(health::meta))
         .route("/api/v1/capabilities", get(health::capabilities))
         .merge(auth_router())
+        .merge(admin::router())
+        .merge(mcp::router())
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/tasks/{id}", patch(update_task).delete(delete_task))
         .route("/api/v1/projects", get(list_projects).post(create_project))
@@ -455,7 +469,8 @@ async fn main() {
         )
         .route(
             "/api/v1/memory/analyses/{id}",
-            get(memory_analysis::get_analysis).post(memory_analysis::start_analysis)
+            get(memory_analysis::get_analysis)
+                .post(memory_analysis::start_analysis)
                 .layer(DefaultBodyLimit::max(2_000_000)),
         )
         .route(
@@ -574,6 +589,14 @@ async fn expire_inactive_conversations(
     user_id: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     let timestamp = now();
+    let retention_days = sqlx::query_scalar::<_, i64>(
+        "SELECT conversation_retention_days FROM admin_settings WHERE singleton=1",
+    )
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or(7)
+    .clamp(1, 3650);
+    let retention_modifier = format!("-{retention_days} days");
     sqlx::query(
         "UPDATE conversations
          SET deleted_at=?, updated_at=?, version=version+1
@@ -583,12 +606,13 @@ async fn expire_inactive_conversations(
               WHERE m.user_id=conversations.user_id
                 AND m.conversation_id=conversations.id),
              conversations.updated_at
-           )) < julianday('now', '-7 days')",
+           )) < julianday('now', ?)",
     )
     .bind(timestamp.clone())
     .bind(timestamp)
     .bind(user_id)
     .bind(user_id)
+    .bind(retention_modifier)
     .execute(pool)
     .await?;
     Ok(())

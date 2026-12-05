@@ -235,6 +235,32 @@ pub enum GatewayMessage {
         conversation_id: String,
         payload: Value,
     },
+    #[serde(rename = "tool.list")]
+    ToolList { version: u32, request_id: String },
+    #[serde(rename = "tool.list.result")]
+    ToolListResult {
+        version: u32,
+        request_id: String,
+        tools: Vec<Value>,
+    },
+    #[serde(rename = "tool.call")]
+    ToolCall {
+        version: u32,
+        request_id: String,
+        conversation_id: String,
+        tool: String,
+        #[serde(default)]
+        arguments: Value,
+    },
+    #[serde(rename = "tool.result")]
+    ToolResult {
+        version: u32,
+        request_id: String,
+        #[serde(default)]
+        result: Option<Value>,
+        #[serde(default)]
+        error: Option<String>,
+    },
     #[serde(rename = "hello")]
     Hello {
         version: u32,
@@ -598,6 +624,8 @@ impl GatewayMessage {
             Self::MemoryAnalyze { request_id, .. }
             | Self::SessionInfo { request_id, .. }
             | Self::WorkspaceRequest { request_id, .. }
+            | Self::ToolList { request_id, .. }
+            | Self::ToolCall { request_id, .. }
             | Self::ClarifyResolve { request_id, .. }
             | Self::ApprovalResolve { request_id, .. } => Some(request_id),
             Self::MessageSend { message_id, .. }
@@ -612,6 +640,8 @@ impl GatewayMessage {
             Self::MemoryResult { request_id, .. }
             | Self::SessionReply { request_id, .. }
             | Self::WorkspaceResponse { request_id, .. }
+            | Self::ToolListResult { request_id, .. }
+            | Self::ToolResult { request_id, .. }
             | Self::ApprovalResolve { request_id, .. }
             | Self::ClarifyResolve { request_id, .. } => Some(request_id),
             Self::MessageAck {
@@ -892,6 +922,10 @@ pub fn parse_message(input: &str) -> Result<GatewayMessage, ProtocolError> {
             | "memory.result"
             | "workspace.request"
             | "workspace.response"
+            | "tool.list"
+            | "tool.list.result"
+            | "tool.call"
+            | "tool.result"
             | "session.info"
             | "session.reply"
             | "error"
@@ -1005,32 +1039,77 @@ fn validate_message_text_or_attachments(
 
 fn validate_message(message: &GatewayMessage) -> Result<(), ProtocolError> {
     match message {
-        GatewayMessage::MemoryAnalyze { request_id, content, image_base64, source_urls, .. } => {
-            if request_id.trim().is_empty() || request_id.len() > 160
+        GatewayMessage::MemoryAnalyze {
+            request_id,
+            content,
+            image_base64,
+            source_urls,
+            ..
+        } => {
+            if request_id.trim().is_empty()
+                || request_id.len() > 160
                 || crate::memory_analysis::validate_input(content, image_base64.as_deref()).is_err()
-                || crate::memory_analysis::validate_source_urls(source_urls).is_err() {
+                || crate::memory_analysis::validate_source_urls(source_urls).is_err()
+            {
                 return Err(ProtocolError::InvalidMessage);
             }
         }
-        GatewayMessage::MemoryResult { request_id, content, error, category, source_url, video_status, video_summary, video_error, .. } => {
+        GatewayMessage::MemoryResult {
+            request_id,
+            content,
+            error,
+            category,
+            source_url,
+            video_status,
+            video_summary,
+            video_error,
+            ..
+        } => {
             validate_text(request_id)?;
-            if request_id.len() > 160 || content.as_ref().is_some_and(|text| text.trim().is_empty() || text.len() > 100_000)
-                || error.as_ref().is_some_and(|text| text.trim().is_empty() || text.len() > 4000)
+            if request_id.len() > 160
+                || content
+                    .as_ref()
+                    .is_some_and(|text| text.trim().is_empty() || text.len() > 100_000)
+                || error
+                    .as_ref()
+                    .is_some_and(|text| text.trim().is_empty() || text.len() > 4000)
                 || content.is_some() == error.is_some()
-                || !crate::memory_analysis::valid_metadata(category.as_deref(), source_url.as_deref(), video_status.as_deref(), video_summary.as_deref(), video_error.as_deref()) {
+                || !crate::memory_analysis::valid_metadata(
+                    category.as_deref(),
+                    source_url.as_deref(),
+                    video_status.as_deref(),
+                    video_summary.as_deref(),
+                    video_error.as_deref(),
+                )
+            {
                 return Err(ProtocolError::InvalidMessage);
             }
         }
-        GatewayMessage::SessionInfo { request_id, conversation_id, session_id, .. } => {
+        GatewayMessage::SessionInfo {
+            request_id,
+            conversation_id,
+            session_id,
+            ..
+        } => {
             for value in [request_id, conversation_id, session_id] {
                 validate_text(value)?;
-                if value.len() > 160 { return Err(ProtocolError::InvalidMessage); }
+                if value.len() > 160 {
+                    return Err(ProtocolError::InvalidMessage);
+                }
             }
         }
-        GatewayMessage::SessionReply { request_id, conversation_id, status, message, .. } => {
+        GatewayMessage::SessionReply {
+            request_id,
+            conversation_id,
+            status,
+            message,
+            ..
+        } => {
             for value in [request_id, conversation_id, status] {
                 validate_text(value)?;
-                if value.len() > 160 { return Err(ProtocolError::InvalidMessage); }
+                if value.len() > 160 {
+                    return Err(ProtocolError::InvalidMessage);
+                }
             }
             if message.as_ref().is_some_and(|text| text.len() > 4000) {
                 return Err(ProtocolError::InvalidMessage);
@@ -1054,6 +1133,59 @@ fn validate_message(message: &GatewayMessage) -> Result<(), ProtocolError> {
                 || conversation_id.len() > 160
                 || !payload.is_object()
                 || payload.to_string().len() > 1_500_000
+            {
+                return Err(ProtocolError::InvalidMessage);
+            }
+        }
+        GatewayMessage::ToolList { request_id, .. } => {
+            validate_text(request_id)?;
+            if request_id.len() > 160 {
+                return Err(ProtocolError::InvalidMessage);
+            }
+        }
+        GatewayMessage::ToolListResult {
+            request_id, tools, ..
+        } => {
+            validate_text(request_id)?;
+            if request_id.len() > 160 || tools.len() > 256 {
+                return Err(ProtocolError::InvalidMessage);
+            }
+            for tool in tools {
+                if !tool.is_object() || tool.to_string().len() > 1_000_000 {
+                    return Err(ProtocolError::InvalidMessage);
+                }
+            }
+        }
+        GatewayMessage::ToolCall {
+            request_id,
+            conversation_id,
+            tool,
+            arguments,
+            ..
+        } => {
+            for value in [request_id, conversation_id, tool] {
+                validate_text(value)?;
+                if value.len() > 160 {
+                    return Err(ProtocolError::InvalidMessage);
+                }
+            }
+            if !arguments.is_object() || arguments.to_string().len() > 2 * 1024 * 1024 {
+                return Err(ProtocolError::InvalidMessage);
+            }
+        }
+        GatewayMessage::ToolResult {
+            request_id,
+            result,
+            error,
+            ..
+        } => {
+            validate_text(request_id)?;
+            if request_id.len() > 160
+                || result.is_some() == error.is_some()
+                || error.as_ref().is_some_and(|text| text.len() > 4000)
+                || result
+                    .as_ref()
+                    .is_some_and(|value| value.to_string().len() > 1_500_000)
             {
                 return Err(ProtocolError::InvalidMessage);
             }
@@ -1228,10 +1360,14 @@ fn validate_event(message: &GatewayMessage) -> Result<(), ProtocolError> {
                 return Err(ProtocolError::InvalidMessage);
             }
         }
-        GatewayMessage::AgentComplete { run_id, message_id, .. } => {
+        GatewayMessage::AgentComplete {
+            run_id, message_id, ..
+        } => {
             validate_text(run_id)?;
-            if let Some(value) = message_id { validate_text(value)?; }
-        },
+            if let Some(value) = message_id {
+                validate_text(value)?;
+            }
+        }
         GatewayMessage::AgentError {
             run_id,
             code,
@@ -2143,9 +2279,18 @@ mod tests {
         let wire = serde_json::to_string(&original).unwrap();
         assert_eq!(parse_message(&wire).unwrap(), original);
         assert_eq!(serde_json::from_str::<Value>(&wire).unwrap()["seq"], 7);
-        assert_eq!(serde_json::from_str::<Value>(&wire).unwrap()["message_id"], "persisted-reply-1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&wire).unwrap()["message_id"],
+            "persisted-reply-1"
+        );
         let legacy = wire.replace(",\"message_id\":\"persisted-reply-1\"", "");
-        assert!(matches!(parse_message(&legacy).unwrap(), GatewayMessage::AgentComplete { message_id: None, .. }));
+        assert!(matches!(
+            parse_message(&legacy).unwrap(),
+            GatewayMessage::AgentComplete {
+                message_id: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -2203,6 +2348,39 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn agent_tool_bridge_frames_round_trip() {
+        let list =
+            parse_message(r#"{"version":1,"type":"tool.list","request_id":"tools-1"}"#).unwrap();
+        assert!(matches!(
+            list,
+            GatewayMessage::ToolList { ref request_id, .. } if request_id == "tools-1"
+        ));
+        let call = parse_message(
+            r#"{"version":1,"type":"tool.call","request_id":"call-1","conversation_id":"c","tool":"read_file","arguments":{"path":"a"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            call,
+            GatewayMessage::ToolCall { ref tool, .. } if tool == "read_file"
+        ));
+        let result = parse_message(
+            r#"{"version":1,"type":"tool.result","request_id":"call-1","result":{"ok":true}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            result,
+            GatewayMessage::ToolResult {
+                result: Some(_),
+                ..
+            }
+        ));
+        assert!(parse_message(
+            r#"{"version":1,"type":"tool.call","request_id":"call-2","conversation_id":"c","tool":"read_file","arguments":[]}"#
+        )
+        .is_err());
     }
 
     #[test]

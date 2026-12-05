@@ -306,14 +306,36 @@ async fn publisher_user(state: &NewsState, headers: &HeaderMap) -> Result<String
         .and_then(|v| v.split_once(' '))
         .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && !token.is_empty())
         .map(|(_, token)| token);
-    if !supplied.is_some_and(|token| state.publisher_token.as_deref() == Some(token)) {
+    let env_valid = supplied.is_some_and(|token| state.publisher_token.as_deref() == Some(token));
+    let db_settings = sqlx::query_as::<_, (String, String)>(
+        "SELECT publisher_token_hash,publisher_user_id FROM admin_settings WHERE singleton=1",
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "database_error",
+            "news request failed",
+        )
+    })?;
+    let db_valid = supplied.is_some_and(|token| {
+        db_settings
+            .as_ref()
+            .is_some_and(|(hash, _)| !hash.is_empty() && hash == &token_hash(token))
+    });
+    if !env_valid && !db_valid {
         return Err(api_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
             "publisher credentials required",
         ));
     }
-    let Some(user_id) = state.publisher_user_id.as_deref() else {
+    let db_user = db_settings
+        .as_ref()
+        .map(|(_, user_id)| user_id.as_str())
+        .filter(|user_id| !user_id.is_empty());
+    let Some(user_id) = db_user.or(state.publisher_user_id.as_deref()) else {
         return Err(api_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",

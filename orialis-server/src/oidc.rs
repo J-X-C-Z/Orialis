@@ -29,6 +29,19 @@ fn issuer() -> String {
     ISSUER.to_owned()
 }
 
+async fn runtime_issuer(state: &AppState) -> String {
+    sqlx::query_as::<_, (bool, String)>(
+        "SELECT oidc_enabled,oidc_issuer FROM admin_settings WHERE singleton=1",
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten()
+    .filter(|(enabled, issuer)| *enabled && !issuer.trim().is_empty())
+    .map(|(_, issuer)| issuer)
+    .unwrap_or_else(issuer)
+}
+
 const CALLBACK: &str = "/api/v1/auth/oidc/callback";
 const COOKIE_PATH: &str = "/api/v1/auth/oidc";
 
@@ -65,7 +78,9 @@ fn same_origin(headers: &HeaderMap, state: &AppState) -> Result<(), AppError> {
     }
     Ok(())
 }
-async fn provider() -> Result<(CoreProviderMetadata, reqwest::Client, String, String), AppError> {
+async fn provider(
+    state: &AppState,
+) -> Result<(CoreProviderMetadata, reqwest::Client, String, String), AppError> {
     #[cfg(test)]
     if let Some((issuer, client_id, secret)) = TEST_PROVIDER.get() {
         let http = reqwest::Client::builder()
@@ -82,21 +97,45 @@ async fn provider() -> Result<(CoreProviderMetadata, reqwest::Client, String, St
         .map_err(|_| unavailable())?;
         return Ok((metadata, http, client_id.clone(), secret.clone()));
     }
-    let client_id = std::env::var("ORIALIS_OIDC_CLIENT_ID")
+    let db = sqlx::query_as::<_, (bool, String, String, String)>(
+        "SELECT oidc_enabled,oidc_issuer,oidc_client_id,oidc_client_secret
+         FROM admin_settings WHERE singleton=1",
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten();
+    let db_configured = db
+        .as_ref()
+        .is_some_and(|(enabled, issuer, client_id, secret)| {
+            *enabled
+                && !issuer.trim().is_empty()
+                && !client_id.trim().is_empty()
+                && !secret.is_empty()
+        });
+    let env_client_id = std::env::var("ORIALIS_OIDC_CLIENT_ID")
         .ok()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(unavailable)?;
-    let secret = std::env::var("ORIALIS_OIDC_CLIENT_SECRET")
+        .filter(|s| !s.is_empty());
+    let env_secret = std::env::var("ORIALIS_OIDC_CLIENT_SECRET")
         .ok()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(unavailable)?;
+        .filter(|s| !s.is_empty());
+    let (issuer_url, client_id, secret) = if db_configured {
+        let (_, issuer, client_id, secret) = db.expect("checked configuration");
+        (issuer, client_id, secret)
+    } else {
+        (
+            issuer(),
+            env_client_id.ok_or_else(unavailable)?,
+            env_secret.ok_or_else(unavailable)?,
+        )
+    };
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|_| unavailable())?;
     let metadata = CoreProviderMetadata::discover_async(
-        IssuerUrl::new(ISSUER.to_owned()).map_err(|_| unavailable())?,
+        IssuerUrl::new(issuer_url).map_err(|_| unavailable())?,
         &http,
     )
     .await
@@ -126,7 +165,7 @@ pub(crate) async fn start(
     } else {
         None
     };
-    let (metadata, _, client_id, secret) = provider().await?;
+    let (metadata, _, client_id, secret) = provider(&state).await?;
     let client = CoreClient::from_provider_metadata(
         metadata,
         ClientId::new(client_id),
@@ -214,7 +253,7 @@ async fn callback_inner(
     let code = query.code.ok_or(AppError::Unauthorized)?;
     let row: (String, String, Option<String>) = sqlx::query_as("DELETE FROM oidc_transactions WHERE state_hash=? AND browser_hash=? AND expires_at>? RETURNING nonce,verifier,session_hash")
         .bind(auth::hash_token(&csrf)).bind(auth::hash_token(&browser)).bind(now()).fetch_optional(&state.pool).await?.ok_or(AppError::Unauthorized)?;
-    let (metadata, http, client_id, secret) = provider().await?;
+    let (metadata, http, client_id, secret) = provider(state).await?;
     let client = CoreClient::from_provider_metadata(
         metadata,
         ClientId::new(client_id),
@@ -245,10 +284,11 @@ async fn callback_inner(
     } else {
         None
     };
+    let identity_issuer = runtime_issuer(state).await;
     let user_id = if let Some(mapping) = mapping {
-        resolve_approved_identity(&state.pool, &issuer(), &subject, &mapping.user_id).await?
+        resolve_approved_identity(&state.pool, &identity_issuer, &subject, &mapping.user_id).await?
     } else {
-        resolve_identity(&state.pool, &issuer(), &subject, row.2.as_deref()).await?
+        resolve_identity(&state.pool, &identity_issuer, &subject, row.2.as_deref()).await?
     };
     let exchange = random();
     sqlx::query("DELETE FROM oidc_exchanges WHERE expires_at <= ?")
@@ -277,7 +317,7 @@ fn verified_subject(
 
 fn study_scope_granted(requested: bool, scopes: Option<&Vec<Scope>>) -> bool {
     requested
-        && scopes.map_or(true, |scopes| {
+        && scopes.is_none_or(|scopes| {
             scopes
                 .iter()
                 .any(|scope| scope.as_str() == "study_identity")

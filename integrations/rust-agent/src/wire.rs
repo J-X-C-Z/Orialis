@@ -157,6 +157,19 @@ pub fn validate(v: &mut Value) -> Result<()> {
                 "invalid workspace payload"
             );
         }
+        "tool.list" => {
+            ensure!(text(v, "request_id")?.len() <= 160, "invalid tool request id");
+        }
+        "tool.call" => {
+            for key in ["request_id", "tool", "conversation_id"] {
+                ensure!(text(v, key)?.len() <= 160, "invalid tool call identity");
+            }
+            ensure!(
+                v.get("arguments").is_none_or(Value::is_object)
+                    && v.get("arguments").map_or(true, |value| value.to_string().len() <= 1_500_000),
+                "invalid tool call arguments"
+            );
+        }
         "session.info" | "session.reset" => {
             for key in ["request_id", "conversation_id", "session_id"] {
                 ensure!(text(v, key)?.len() <= 160, "invalid session identifier");
@@ -446,5 +459,15 @@ mod tests {
         ] {
             assert!(validate(&mut v.clone()).is_err());
         }
+    }
+
+    #[test]
+    fn host_tool_bridge_frames_are_accepted() {
+        let list = json!({"version":1,"type":"tool.list","request_id":"tools-1"});
+        assert!(parse(&list.to_string()).is_ok());
+        let call = json!({"version":1,"type":"tool.call","request_id":"call-1","conversation_id":"c","tool":"read_file","arguments":{"path":"a"}});
+        assert!(parse(&call.to_string()).is_ok());
+        let bad = json!({"version":1,"type":"tool.call","request_id":"call-1","conversation_id":"c","tool":"read_file","arguments":[]});
+        assert!(parse(&bad.to_string()).is_err());
     }
 }
