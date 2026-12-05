@@ -293,13 +293,36 @@ async fn confirm_login(state: &AppState, headers: &HeaderMap, query: &AuthorizeQ
     {
         return Html(authorize_page(query, "此账户暂不可用，请稍后重试。", None)).into_response();
     }
-    let mut response = issue_authorization_for(state, query, &user_id).await;
+    let response = issue_authorization_for(state, query, &user_id).await;
+    // A bare redirect leaves the consent form on screen while the client site loads, and a second
+    // click aborts that navigation (the code is already spent). Replace the form with a plain
+    // "returning" page that carries the redirect.
+    let mut response = match response
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+    {
+        Some(target) => returning_page(target),
+        None => response,
+    };
     if let Ok(value) = HeaderValue::from_str(&format!(
         "{MCP_EXCHANGE_COOKIE}=; Path=/api/v1/mcp/oauth; Max-Age=0; Secure; HttpOnly; SameSite=Lax"
     )) {
         response.headers_mut().append(header::SET_COOKIE, value);
     }
     response
+}
+
+fn returning_page(target: &str) -> Response {
+    let js_target = serde_json::to_string(target)
+        .unwrap_or_default()
+        .replace('<', "\\u003c");
+    let page = format!(
+        "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta http-equiv=\"refresh\" content=\"0;url={}\"><title>授权 Orialis MCP</title><style>body{{font-family:system-ui;background:#f7f7f5;margin:0;padding:2rem}}main{{max-width:32rem;margin:auto;background:white;border-radius:1rem;padding:2rem;box-shadow:0 8px 30px #0001}}</style><main><h1>已授权</h1><p>正在返回客户端，请稍候，不要重复点击。</p><p><a href=\"{}\">没有自动跳转？点这里继续</a></p></main><script>location.replace({js_target})</script></html>",
+        escape(target),
+        escape(target)
+    );
+    no_store(Html(page).into_response())
 }
 
 /// Cookie names shared with the unified sign-in callback.
@@ -481,7 +504,7 @@ fn authorize_page(query: &AuthorizeQuery, error: &str, signed_in: Option<&str>) 
     let client = escape(query.client_id.as_deref().unwrap_or(""));
     let body = match signed_in {
         Some(name) => format!(
-            "<p>已通过统一账号登录为 <b>{}</b>。客户端 <code>{client}</code> 请求访问你的 Orialis 账户，确认授权？</p><p class=\"error\">{}</p><form method=\"post\">{hidden}<input type=\"hidden\" name=\"token\" value=\"\"><button type=\"submit\">授权</button></form>",
+            "<p>已通过统一账号登录为 <b>{}</b>。客户端 <code>{client}</code> 请求访问你的 Orialis 账户，确认授权？</p><p class=\"error\">{}</p><form method=\"post\" onsubmit=\"this.querySelector('button').disabled=true\">{hidden}<input type=\"hidden\" name=\"token\" value=\"\"><button type=\"submit\">授权</button></form>",
             escape(name),
             escape(error)
         ),

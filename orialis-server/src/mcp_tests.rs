@@ -437,7 +437,7 @@ async fn authorize_page_uses_unified_sign_in_and_confirms_once() {
     .await;
     assert_eq!(status, 403);
 
-    let (status, head, _) = raw_request(
+    let (status, head, page) = raw_request(
         &server,
         "POST",
         "/api/v1/mcp/oauth/authorize",
@@ -445,12 +445,14 @@ async fn authorize_page_uses_unified_sign_in_and_confirms_once() {
         &form,
     )
     .await;
-    assert!(status == 303 || status == 307, "{head}");
+    assert_eq!(status, 200, "{head}");
     assert!(
-        head.contains("http://localhost:9999/callback?code="),
-        "{head}"
+        page.contains("http://localhost:9999/callback?code="),
+        "{page}"
     );
-    assert!(head.contains("state=xyz"));
+    assert!(page.contains("state=xyz"));
+    assert!(page.contains("location.replace"));
+    assert!(!page.contains("<form"));
     let granted: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM mcp_oauth_codes WHERE user_id='u1'")
             .fetch_one(&server.pool)
