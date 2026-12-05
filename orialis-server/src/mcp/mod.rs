@@ -151,11 +151,17 @@ fn origin_allowed(headers: &HeaderMap, state: &AppState) -> bool {
         || origin.starts_with("http://localhost")
 }
 
+/// Unknown versions are tolerated: ChatGPT sends a version this server has not
+/// listed, and a 400 there stops it before `tools/list`. Negotiation happens in
+/// `initialize`; the header is only logged.
 fn protocol_header_valid(headers: &HeaderMap) -> bool {
-    headers
+    let value = headers
         .get("mcp-protocol-version")
-        .and_then(|value| value.to_str().ok())
-        .is_none_or(|value| SUPPORTED_PROTOCOLS.contains(&value))
+        .and_then(|value| value.to_str().ok());
+    if let Some(value) = value.filter(|value| !SUPPORTED_PROTOCOLS.contains(value)) {
+        tracing::info!(version = value, "MCP request with unlisted protocol version");
+    }
+    true
 }
 
 async fn handle_options() -> Response {
@@ -226,6 +232,7 @@ async fn handle_post(
     };
     let id = message.get("id").cloned();
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+    tracing::debug!(method, "MCP request");
     if id.is_none() {
         let mut response = StatusCode::ACCEPTED.into_response();
         add_cors(&mut response);
